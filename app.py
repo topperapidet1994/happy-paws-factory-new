@@ -1114,6 +1114,42 @@ def _load_persistent_logo_bytes() -> bytes | None:
     return None
 
 
+
+def _load_persistent_logo_bytes() -> bytes | None:
+    persisted = _load_persisted_state()
+    if persisted.get("logo_removed") is True:
+        return None
+
+    try:
+        if PERSISTENT_LOGO_FILE.exists() and PERSISTENT_LOGO_FILE.stat().st_size > 100:
+            return PERSISTENT_LOGO_FILE.read_bytes()
+    except Exception:
+        pass
+
+    b64_str = str(persisted.get("logo_b64") or "").strip()
+    if b64_str:
+        try:
+            decoded = base64.b64decode(b64_str.encode("ascii"))
+            if len(decoded) > 100:
+                PERSISTENT_LOGO_DIR.mkdir(parents=True, exist_ok=True)
+                PERSISTENT_LOGO_FILE.write_bytes(decoded)
+                return decoded
+        except Exception:
+            pass
+
+    for cand in DEFAULT_LOGO_CANDIDATES:
+        try:
+            if cand.exists() and cand.is_file():
+                data = cand.read_bytes()
+                if len(data) > 100:
+                    _save_persistent_logo_bytes(data)
+                    return data
+        except Exception:
+            continue
+
+    return None
+
+
 def _load_persistent_categories_meta() -> dict[str, str]:
     out: dict[str, str] = {}
     try:
@@ -2105,66 +2141,6 @@ def _build_standard_artifacts(
     }
 
 
-def _sync_clone_state_when_file_or_reanalyze_changes() -> int:
-    """
-    ตรวจสอบว่าไฟล์ที่อัปโหลดในโหมด Clone มีการเปลี่ยนไฟล์หรือกดปุ่มวิเคราะห์ซ้ำหรือไม่
-    หากเปลี่ยนไฟล์หรือกดวิเคราะห์ซ้ำ จะล้างผลวิเคราะห์/พรีวิวเก่าทิ้งทันทีเพื่อให้วิเคราะห์ใหม่ทุกครั้ง
-    """
-    reanalyze_cnt = int(st.session_state.get("clone_reanalyze_counter", 0))
-    file_sig = ""
-    for k, v in st.session_state.items():
-        if hasattr(v, "name") and hasattr(v, "size"):
-            try:
-                file_sig += f"{k}:{getattr(v, 'name', '')}:{getattr(v, 'size', 0)};"
-            except Exception:
-                pass
-        elif isinstance(v, list) and v and hasattr(v[0], "name") and hasattr(v[0], "size"):
-            try:
-                for uf in v:
-                    file_sig += f"{k}:{getattr(uf, 'name', '')}:{getattr(uf, 'size', 0)};"
-            except Exception:
-                pass
-
-    cur_sig = f"{file_sig}|run={reanalyze_cnt}"
-    if st.session_state.get("last_clone_upload_sig") != cur_sig:
-        st.session_state["last_clone_upload_sig"] = cur_sig
-        for stale_key in list(st.session_state.keys()):
-            if any(
-                tag in str(stale_key).lower()
-                for tag in (
-                    "clone_analysis",
-                    "cloned_layout",
-                    "cloned_pages",
-                    "clean_template",
-                    "clone_preview",
-                    "scanned_pattern",
-                )
-            ):
-                if stale_key != "clone_reanalyze_counter":
-                    st.session_state.pop(stale_key, None)
-        st.session_state.pop("std_art_cache_key", None)
-    return reanalyze_cnt
-
-
-def _invoke_clone_worksheet_ui(
-    api_key: str,
-    reanalyze_counter: int = 0,
-):
-    """เรียก render_clone_worksheet_ui อย่างปลอดภัย รองรับทั้งเวอร์ชันที่มีพารามิเตอร์เพิ่มเติมและเวอร์ชันมาตรฐาน"""
-    try:
-        sig = inspect.signature(render_clone_worksheet_ui)
-        kwargs: dict = {}
-        if "api_key" in sig.parameters:
-            kwargs["api_key"] = api_key
-        if "force_reanalyze" in sig.parameters:
-            kwargs["force_reanalyze"] = True
-        if "reanalyze_counter" in sig.parameters:
-            kwargs["reanalyze_counter"] = reanalyze_counter
-        return render_clone_worksheet_ui(**kwargs)
-    except TypeError:
-        return render_clone_worksheet_ui(api_key=api_key)
-
-
 persisted_init = _load_persisted_state()
 secret_gemini_key = _get_secret("GEMINI_API_KEY", "").strip()
 saved_gemini_key = str(persisted_init.get("gemini_api_key") or "").strip()
@@ -2217,8 +2193,6 @@ if "logo_manage_msg" not in st.session_state:
     st.session_state["logo_manage_msg"] = ""
 if "gh_manage_msg" not in st.session_state:
     st.session_state["gh_manage_msg"] = ""
-if "clone_reanalyze_counter" not in st.session_state:
-    st.session_state["clone_reanalyze_counter"] = 0
 
 from studio_patches import apply_studio_patches
 apply_studio_patches()
@@ -3109,6 +3083,8 @@ if selected_section == section_labels[0]:
                 st.session_state.pop("std_art_cache_key", None)
             st.session_state["ai_cover_msg"] = cov_msg
             st.rerun()
+   
+
 
     with c_right:
         st.markdown("### แก้ไขข้อความ และขนาดฟอนต์บนปก (อยู่หน้าเดิมทันที)")
@@ -3366,39 +3342,8 @@ elif selected_section == section_labels[3]:
 
 elif selected_section == section_labels[4]:
     st.session_state["current_section"] = section_labels[4]
-    reanalyze_cnt = _sync_clone_state_when_file_or_reanalyze_changes()
-
-    cl_top1, cl_top2 = st.columns([3.0, 1.2])
-    with cl_top1:
-        st.caption(
-            "ทุกไฟล์ที่อัปโหลดจะถูกสแกนและวิเคราะห์รูปแบบใหม่ทุกครั้งเพื่อสร้างใบงานใหม่ตามไฟล์จริง "
-            "โดยบังคับขอบเขตให้อยู่ในหน้ากระดาษเสมอ"
-        )
-    with cl_top2:
-        if st.button("🔄 ล้างผลเดิม & วิเคราะห์ไฟล์ใหม่", key="force_reanalyze_clone_btn", use_container_width=True):
-            st.session_state["clone_reanalyze_counter"] = reanalyze_cnt + 1
-            for stale_key in list(st.session_state.keys()):
-                if any(
-                    tag in str(stale_key).lower()
-                    for tag in (
-                        "clone_analysis",
-                        "cloned_layout",
-                        "cloned_pages",
-                        "clean_template",
-                        "clone_preview",
-                        "scanned_pattern",
-                    )
-                ):
-                    if stale_key != "clone_reanalyze_counter":
-                        st.session_state.pop(stale_key, None)
-            st.session_state.pop("std_art_cache_key", None)
-            st.rerun()
-
     conn_now = st.session_state.get("gemini_conn_state", {})
-    _invoke_clone_worksheet_ui(
-        api_key=conn_now.get("api_key") or active_gemini_key,
-        reanalyze_counter=int(st.session_state.get("clone_reanalyze_counter", 0)),
-    )
+    render_clone_worksheet_ui(api_key=conn_now.get("api_key") or active_gemini_key)
 
 else:
     st.session_state["current_section"] = section_labels[5]
