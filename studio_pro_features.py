@@ -25,13 +25,14 @@ from qa_auditor import (
 
 LOGO_REPO_PATH = "assets/store_logo.png"
 LOCAL_LOGO_CACHE = ".cache_store_logo.png"
+DEFAULT_TEXT_MODEL = "gemini-3.5-flash-lite"
 
 
 def _get_active_gemini_model() -> Optional[str]:
     conn_state = st.session_state.get("gemini_conn_state") or {}
     mdl = conn_state.get("model")
     if isinstance(mdl, str) and mdl.strip():
-        return mdl.strip()
+        return mdl.strip().removeprefix("models/")
     return None
 
 
@@ -203,7 +204,7 @@ def build_complete_tpt_listing(
     grade_level: str,
     num_pages: int,
     sample_summary: str = "",
-    model_name: str = "gemini-2.5-flash",
+    model_name: str = DEFAULT_TEXT_MODEL,
 ) -> Dict[str, Any]:
     client = genai.Client(api_key=api_key)
     prompt = f"""
@@ -282,7 +283,7 @@ def render_single_page_tpt_listing_ui(
                         grade_level=custom_grade,
                         num_pages=num_pages,
                         sample_summary=sample_summary,
-                        model_name=_get_active_gemini_model() or "gemini-2.5-flash",
+                        model_name=_get_active_gemini_model() or DEFAULT_TEXT_MODEL,
                     )
             except Exception as e:
                 st.error(f"สร้างข้อมูล Listing ไม่สำเร็จ: {e}")
@@ -317,7 +318,7 @@ def ai_edit_page_items(
     api_key: str,
     current_items: List[Dict[str, Any]],
     instruction: str,
-    model_name: str = "gemini-2.5-flash",
+    model_name: str = DEFAULT_TEXT_MODEL,
 ) -> List[Dict[str, Any]]:
     client = genai.Client(api_key=api_key)
     prompt = f"""
