@@ -336,6 +336,154 @@ def scan_worksheet_slots_exact(
     }
 
 
+def scan_detected_elements_layout(
+    image: Image.Image,
+    blank_right_boxes: bool = True,
+) -> Dict[str, Any]:
+    """
+    สแกนหาชิ้นส่วนจริงในภาพก่อน แล้วจึงกำหนดกรอบจากตำแหน่งที่ตรวจพบจริง
+    ไม่ใช้พิกัดตารางฟิกตายตัว
+    """
+    rgb = image.convert("RGB")
+    img_w, img_h = rgb.size
+    arr = np.array(rgb, dtype=np.uint8)
+
+    lum = arr.mean(axis=2)
+    bg_lum = float(np.percentile(lum, 92))
+    mask = lum < (bg_lum - 25.0)
+
+    mx = max(2, int(img_w * 0.02))
+    my = max(2, int(img_h * 0.02))
+    work = np.zeros_like(mask, dtype=bool)
+    work[my : img_h - my, mx : img_w - mx] = mask[my : img_h - my, mx : img_w - mx]
+
+    h_long = work.sum(axis=1) > int(img_w * 0.65)
+    work[h_long, :] = False
+    v_long = work.sum(axis=0) > int(img_h * 0.65)
+    work[:, v_long] = False
+
+    visited = np.zeros_like(work, dtype=bool)
+    raw_boxes: List[Tuple[int, int, int, int]] = []
+
+    for y in range(my, img_h - my):
+        xs = np.where(work[y] & (~visited[y]))[0]
+        for x in xs:
+            if visited[y, x]:
+                continue
+            q = deque([(y, x)])
+            visited[y, x] = True
+            min_x = max_x = x
+            min_y = max_y = y
+            area = 0
+            while q:
+                cy, cx = q.popleft()
+                area += 1
+                if cx < min_x:
+                    min_x = cx
+                if cx > max_x:
+                    max_x = cx
+                if cy < min_y:
+                    min_y = cy
+                if cy > max_y:
+                    max_y = cy
+                for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                    if my <= ny < img_h - my and mx <= nx < img_w - mx:
+                        if not visited[ny, nx] and work[ny, nx]:
+                            visited[ny, nx] = True
+                            q.append((ny, nx))
+
+            bw = max_x - min_x + 1
+            bh = max_y - min_y + 1
+            if area >= 12 and bw < img_w * 0.45 and bh < img_h * 0.35:
+                raw_boxes.append((min_x, min_y, max_x + 1, max_y + 1))
+
+    body_boxes = [b for b in raw_boxes if ((b[1] + b[3]) / 2.0) > img_h * 0.17]
+
+    body_boxes.sort(key=lambda b: ((b[1] + b[3]) / 2.0, b[0]))
+    row_clusters: List[List[Tuple[int, int, int, int]]] = []
+    row_y_centers: List[float] = []
+    row_tol = max(18.0, img_h * 0.045)
+
+    for b in body_boxes:
+        cy = (b[1] + b[3]) / 2.0
+        placed = False
+        for idx, r_cy in enumerate(row_y_centers):
+            if abs(cy - r_cy) <= row_tol:
+                row_clusters[idx].append(b)
+                row_y_centers[idx] = float(np.mean([(x[1] + x[3]) / 2.0 for x in row_clusters[idx]]))
+                placed = True
+                break
+        if not placed:
+            row_clusters.append([b])
+            row_y_centers.append(cy)
+
+    items: List[Dict[str, Any]] = []
+    digit_heights: List[int] = []
+
+    for r_idx, group in enumerate(row_clusters, start=1):
+        if len(group) < 2:
+            continue
+        group_sorted = sorted(group, key=lambda b: b[0])
+        rx1 = min(b[0] for b in group_sorted)
+        ry1 = min(b[1] for b in group_sorted)
+        rx2 = max(b[2] for b in group_sorted)
+        ry2 = max(b[3] for b in group_sorted)
+
+        left_candidates = [b for b in group_sorted if ((b[0] + b[2]) / 2.0) < img_w * 0.50]
+        right_candidates = [b for b in group_sorted if ((b[0] + b[2]) / 2.0) >= img_w * 0.55]
+
+        slots: List[Dict[str, Any]] = []
+        for s_i, rb in enumerate(right_candidates, start=1):
+            bx1, by1, bx2, by2 = rb
+            bh = by2 - by1
+            if 8 <= bh <= img_h * 0.08:
+                digit_heights.append(bh)
+            slots.append({
+                "slot_index": s_i,
+                "is_blank": bool(blank_right_boxes and s_i == len(right_candidates)),
+                "value": "",
+                "box": [
+                    round((by1 / img_h) * 1000.0, 1),
+                    round((bx1 / img_w) * 1000.0, 1),
+                    round((by2 / img_h) * 1000.0, 1),
+                    round((bx2 / img_w) * 1000.0, 1),
+                ],
+            })
+
+        image_box = None
+        if left_candidates:
+            lx1 = min(b[0] for b in left_candidates)
+            ly1 = min(b[1] for b in left_candidates)
+            lx2 = max(b[2] for b in left_candidates)
+            ly2 = max(b[3] for b in left_candidates)
+            image_box = [
+                round((ly1 / img_h) * 1000.0, 1),
+                round((lx1 / img_w) * 1000.0, 1),
+                round((ly2 / img_h) * 1000.0, 1),
+                round((lx2 / img_w) * 1000.0, 1),
+            ]
+
+        items.append({
+            "id": r_idx,
+            "problem_box": [
+                round((ry1 / img_h) * 1000.0, 1),
+                round((rx1 / img_w) * 1000.0, 1),
+                round((ry2 / img_h) * 1000.0, 1),
+                round((rx2 / img_w) * 1000.0, 1),
+            ],
+            "image_box": image_box,
+            "slots": slots,
+        })
+
+    target_h = int(np.median(digit_heights)) if digit_heights else max(16, int(img_h * 0.02))
+    return {
+        "mode": "scanned_first_no_fixed_grid",
+        "worksheet_type": "auto-scanned elements layout",
+        "target_digit_height_px": target_h,
+        "items": items,
+    }
+
+
 def build_grid_slot_layout(
     rows: int = 4,
     cols_per_row: int = 5,
@@ -542,7 +690,7 @@ def render_page_no_ai(
 
 
 def pages_to_us_letter_pdf(pages: List[Image.Image], dpi: int = 200) -> bytes:
-    """แปลงรายการหน้าภาพเป็นไฟล์ PDF ขนาด US Letter (8.5\" x 11\")"""
+    """แปลงรายการหน้าภาพเป็นไฟล์ PDF ขนาด US Letter (8.5" x 11")"""
     return export_cloned_pdf(pages=pages, dpi=dpi)
 
 
