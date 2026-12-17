@@ -590,7 +590,11 @@ def render_clone_worksheet_ui(
     # โหมดหลักใหม่: วิเคราะห์รูปแบบแล้วสร้างใบงานใหม่ขึ้นมาเลย
     # ---------------------------------------------------------
     if is_fresh_pattern_mode:
-        if st.button("1. วิเคราะห์รูปแบบจากใบงานต้นฉบับ", type="primary" if not st.session_state.get("fresh_pattern") else "secondary", key="btn_analyze_fresh_pattern"):
+        if st.button(
+            "1. วิเคราะห์รูปแบบจากใบงานต้นฉบับ",
+            type="primary" if not st.session_state.get("fresh_pattern") else "secondary",
+            key="btn_analyze_fresh_pattern",
+        ):
             with st.spinner("กำลังวิเคราะห์รูปแบบ กติกา และช่วงตัวเลขของใบงาน..."):
                 pat = analyze_worksheet_pattern(
                     src_img,
@@ -600,9 +604,8 @@ def render_clone_worksheet_ui(
                 ver = int(st.session_state.get("fp_form_ver", 0)) + 1
                 st.session_state["fp_form_ver"] = ver
                 st.session_state["fresh_pattern"] = pat
-                st.session_state.pop("clone_rendered_pages", None)
-                st.session_state.pop("clone_pdf_bytes", None)
-                st.session_state.pop("clone_pages_probs", None)
+                for old_k in ("clone_rendered_pages", "clone_pdf_bytes", "clone_pages_probs"):
+                    st.session_state.pop(old_k, None)
                 _apply_pattern_to_widget_state(pat, ver)
                 st.rerun()
 
@@ -619,16 +622,19 @@ def render_clone_worksheet_ui(
                 st.session_state["fresh_pattern"] = pattern
                 _apply_pattern_to_widget_state(pattern, ver)
 
+        if pattern.get("_analysis_status"):
+            st.info(str(pattern["_analysis_status"]))
+
         ver = int(st.session_state.get("fp_form_ver", 0))
         st.markdown("#### ปรับแต่งรูปแบบที่วิเคราะห์ได้ก่อนสร้างหน้าใหม่")
         p_c1, p_c2, p_c3 = st.columns(3)
         with p_c1:
-            pattern["worksheet_title"] = st.text_input(
+            fp_title = st.text_input(
                 "ชื่อใบงาน",
                 value=str(pattern.get("worksheet_title", "Math Practice Worksheet")),
                 key=f"fp_title_{ver}",
             )
-            pattern["grade_level"] = st.text_input(
+            fp_grade = st.text_input(
                 "ระดับชั้น",
                 value=str(pattern.get("grade_level", "Kindergarten - Grade 1")),
                 key=f"fp_grade_{ver}",
@@ -637,13 +643,13 @@ def render_clone_worksheet_ui(
             act_options = ["sequence", "addition", "subtraction", "count_match"]
             cur_act = str(pattern.get("activity_type", "sequence")).lower()
             act_idx = act_options.index(cur_act) if cur_act in act_options else 0
-            pattern["activity_type"] = st.selectbox(
+            fp_activity = st.selectbox(
                 "รูปแบบกิจกรรม",
                 act_options,
                 index=act_idx,
                 key=f"fp_activity_{ver}",
             )
-            pattern["items_per_page"] = int(
+            fp_items_per_page = int(
                 st.number_input(
                     "จำนวนข้อต่อหน้า",
                     min_value=3,
@@ -653,7 +659,7 @@ def render_clone_worksheet_ui(
                 )
             )
         with p_c3:
-            pattern["slots_per_item"] = int(
+            fp_slots_per_item = int(
                 st.number_input(
                     "จำนวนช่องต่อข้อ",
                     min_value=2,
@@ -663,49 +669,98 @@ def render_clone_worksheet_ui(
                 )
             )
             blanks_default = ", ".join(str(x) for x in (pattern.get("blank_positions") or [3, 5]))
-            blanks_str = st.text_input("ตำแหน่งช่องว่าง (เริ่มที่ 1)", value=blanks_default, key=f"fp_blanks_{ver}")
-            pattern["blank_positions"] = _parse_blank_indices(blanks_str, int(pattern["slots_per_item"]))
+            fp_blanks_str = st.text_input(
+                "ตำแหน่งช่องว่าง (เริ่มที่ 1)",
+                value=blanks_default,
+                key=f"fp_blanks_{ver}",
+            )
 
         v_c1, v_c2, v_c3 = st.columns(3)
         with v_c1:
-            pattern["min_value"] = int(
-                st.number_input("ค่าต่ำสุด", min_value=0, max_value=999, value=int(pattern.get("min_value", 1)), key=f"fp_min_{ver}")
+            fp_min = int(
+                st.number_input(
+                    "ค่าต่ำสุด",
+                    min_value=0,
+                    max_value=999,
+                    value=int(pattern.get("min_value", 1)),
+                    key=f"fp_min_{ver}",
+                )
             )
         with v_c2:
-            pattern["max_value"] = int(
-                st.number_input("ค่าสูงสุด", min_value=1, max_value=999, value=max(2, int(pattern.get("max_value", 20))), key=f"fp_max_{ver}")
+            fp_max = int(
+                st.number_input(
+                    "ค่าสูงสุด",
+                    min_value=1,
+                    max_value=999,
+                    value=max(2, int(pattern.get("max_value", 20))),
+                    key=f"fp_max_{ver}",
+                )
             )
         with v_c3:
-            pattern["step"] = int(
-                st.number_input("ระยะห่าง (Step)", min_value=-20, max_value=20, value=int(pattern.get("step", 1)) or 1, key=f"fp_step_{ver}")
+            fp_step = int(
+                st.number_input(
+                    "ระยะห่าง (Step)",
+                    min_value=-20,
+                    max_value=20,
+                    value=int(pattern.get("step", 1)) or 1,
+                    key=f"fp_step_{ver}",
+                )
             )
 
-        pattern["instructions"] = st.text_input(
+        fp_inst = st.text_input(
             "คำชี้แจงบนใบงาน",
             value=str(pattern.get("instructions", "Complete each item carefully.")),
             key=f"fp_inst_{ver}",
         )
-        st.session_state["fresh_pattern"] = pattern
+
+        active_pattern = {
+            **pattern,
+            "worksheet_title": fp_title,
+            "grade_level": fp_grade,
+            "activity_type": fp_activity,
+            "items_per_page": fp_items_per_page,
+            "slots_per_item": fp_slots_per_item,
+            "blank_positions": _parse_blank_indices(fp_blanks_str, fp_slots_per_item),
+            "min_value": fp_min,
+            "max_value": max(fp_min + 1, fp_max),
+            "step": fp_step if fp_step != 0 else 1,
+            "instructions": fp_inst,
+        }
+        st.session_state["fresh_pattern"] = active_pattern
 
         col1, col2 = st.columns(2)
         with col1:
-            num_pages = st.number_input("จำนวนหน้าใบงานใหม่", min_value=1, max_value=30, value=5, key="clone_num_pages")
+            num_pages = st.number_input(
+                "จำนวนหน้าใบงานใหม่",
+                min_value=1,
+                max_value=30,
+                value=5,
+                key=f"fresh_num_pages_{ver}",
+            )
         with col2:
-            include_ans_key = st.checkbox("สร้างหน้าเฉลย (Answer Key) ต่อท้าย", value=True, key="clone_inc_key")
+            include_ans_key = st.checkbox(
+                "สร้างหน้าเฉลย (Answer Key) ต่อท้าย",
+                value=True,
+                key=f"fresh_inc_key_{ver}",
+            )
 
-        if st.button("2. สร้างชุดใบงานใหม่ & Export PDF", type="primary", key="btn_clone_generate"):
+        if st.button("2. สร้างชุดใบงานใหม่ & Export PDF", type="primary", key=f"btn_fresh_generate_{ver}"):
             try:
-                st.session_state.pop("clone_rendered_pages", None)
-                st.session_state.pop("clone_pdf_bytes", None)
+                for old_k in ("clone_rendered_pages", "clone_pdf_bytes", "clone_pages_probs"):
+                    st.session_state.pop(old_k, None)
+                gen_seed = int(st.session_state.get("fresh_gen_seed", 0)) + 101
+                st.session_state["fresh_gen_seed"] = gen_seed
+
                 with st.spinner("กำลังสร้างหน้าใบงานใหม่จากรูปแบบที่วิเคราะห์..."):
                     pages_probs = generate_fresh_items_from_pattern(
-                        pattern=pattern,
+                        pattern=active_pattern,
                         num_pages=int(num_pages),
+                        seed=gen_seed,
                     )
                     total_p = len(pages_probs)
                     rendered_pages = [
                         render_fresh_worksheet_page(
-                            pattern=pattern,
+                            pattern=active_pattern,
                             page_items=p_probs,
                             page_number=i + 1,
                             total_pages=total_p,
@@ -717,7 +772,7 @@ def render_clone_worksheet_ui(
                         for i, p_probs in enumerate(pages_probs):
                             rendered_pages.append(
                                 render_fresh_worksheet_page(
-                                    pattern=pattern,
+                                    pattern=active_pattern,
                                     page_items=p_probs,
                                     page_number=i + 1,
                                     total_pages=total_p,
