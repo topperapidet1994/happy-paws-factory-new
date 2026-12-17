@@ -1,0 +1,578 @@
+import io
+import json
+import os
+import re
+from typing import List, Dict, Any, Optional, Tuple
+
+import streamlit as st
+from PIL import Image, ImageDraw
+from google import genai
+from google.genai import types
+
+from worksheet_cloner import (
+    analyze_worksheet_layout,
+    create_clean_template,
+    generate_cloned_problems,
+    render_cloned_page,
+    export_cloned_pdf,
+)
+from qa_auditor import (
+    audit_problems_rule_based,
+    audit_images_rule_based,
+    audit_with_gemini,
+)
+
+
+LOGO_REPO_PATH = "assets/store_logo.png"
+LOCAL_LOGO_CACHE = ".cache_store_logo.png"
+
+
+def save_logo_persistently(
+    logo_bytes: bytes,
+    gh_manager: Any = None,
+) -> bool:
+    try:
+        img = Image.open(io.BytesIO(logo_bytes)).convert("RGBA")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        st.session_state["persistent_logo_bytes"] = png_bytes
+        st.session_state["persistent_logo_image"] = img.copy()
+
+        with open(LOCAL_LOGO_CACHE, "wb") as f:
+            f.write(png_bytes)
+
+        if gh_manager is not None and getattr(gh_manager, "is_configured", lambda: False)():
+            gh_manager.upload_file(
+                repo_path=LOGO_REPO_PATH,
+                content_bytes=png_bytes,
+                commit_message="Update persistent TpT store logo",
+            )
+        return True
+    except Exception as e:
+        st.warning(f"บันทึกโลโก้ไม่สมบูรณ์: {e}")
+        return False
+
+
+def load_logo_persistently(gh_manager: Any = None) -> Optional[Image.Image]:
+    if isinstance(st.session_state.get("persistent_logo_image"), Image.Image):
+        return st.session_state["persistent_logo_image"].copy()
+
+    if isinstance(st.session_state.get("persistent_logo_bytes"), (bytes, bytearray)):
+        img = Image.open(io.BytesIO(st.session_state["persistent_logo_bytes"])).convert("RGBA")
+        st.session_state["persistent_logo_image"] = img.copy()
+        return img
+
+    if os.path.exists(LOCAL_LOGO_CACHE):
+        try:
+            with open(LOCAL_LOGO_CACHE, "rb") as f:
+                data = f.read()
+            img = Image.open(io.BytesIO(data)).convert("RGBA")
+            st.session_state["persistent_logo_bytes"] = data
+            st.session_state["persistent_logo_image"] = img.copy()
+            return img
+        except Exception:
+            pass
+
+    if gh_manager is not None and getattr(gh_manager, "is_configured", lambda: False)():
+        try:
+            data = gh_manager.download_file(LOGO_REPO_PATH)
+            if data:
+                img = Image.open(io.BytesIO(data)).convert("RGBA")
+                st.session_state["persistent_logo_bytes"] = data
+                st.session_state["persistent_logo_image"] = img.copy()
+                with open(LOCAL_LOGO_CACHE, "wb") as f:
+                    f.write(data)
+                return img
+        except Exception:
+            pass
+
+    return None
+
+
+def clear_logo_persistently(gh_manager: Any = None) -> None:
+    st.session_state.pop("persistent_logo_bytes", None)
+    st.session_state.pop("persistent_logo_image", None)
+    if os.path.exists(LOCAL_LOGO_CACHE):
+        try:
+            os.remove(LOCAL_LOGO_CACHE)
+        except Exception:
+            pass
+    if gh_manager is not None and getattr(gh_manager, "is_configured", lambda: False)():
+        try:
+            if hasattr(gh_manager, "delete_file"):
+                gh_manager.delete_file(LOGO_REPO_PATH, commit_message="Remove store logo")
+        except Exception:
+            pass
+
+
+def generate_real_cover_with_gemini(
+    api_key: str,
+    title: str,
+    grade_level: str,
+    theme_style: str,
+    sample_pages: Optional[List[Image.Image]] = None,
+    logo_img: Optional[Image.Image] = None,
+    aspect_ratio: str = "1:1",
+) -> Tuple[Optional[Image.Image], str]:
+    if not api_key:
+        return None, "กรุณาระบุ Gemini API Key ก่อนสร้างภาพปก"
+
+    client = genai.Client(api_key=api_key)
+    models_to_try = [
+        "gemini-nano-banana-3",
+        "gemini-3.1-flash-image",
+        "gemini-3-pro-image",
+    ]
+
+    prompt = (
+        f"Create a clean, vibrant Teachers Pay Teachers educational cover background in '{theme_style}' style "
+        f"for {grade_level or 'elementary students'}, topic '{title or 'Math & Literacy Worksheets'}'. "
+        f"Soft pastel/bright classroom colors, subtle cute educational doodles around the edges, "
+        f"a clean open center area for worksheet previews, NO gibberish text or watermarks."
+    )
+
+    bg_image: Optional[Image.Image] = None
+    last_err = ""
+
+    for m_name in models_to_try:
+        try:
+            resp = client.models.generate_content(
+                model=m_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_modalities=["IMAGE"],
+                    image_config=types.ImageConfig(aspect_ratio=aspect_ratio),
+                ),
+            )
+            for cand in getattr(resp, "candidates", []) or []:
+                content = getattr(cand, "content", None)
+                for part in getattr(content, "parts", []) or []:
+                    inline = getattr(part, "inline_data", None)
+                    if inline and getattr(inline, "data", None):
+                        bg_image = Image.open(io.BytesIO(inline.data)).convert("RGB")
+                        break
+                if bg_image:
+                    break
+            if bg_image:
+                break
+        except Exception as e:
+            last_err = f"{m_name}: {e}"
+            continue
+
+    if bg_image is None:
+        return None, f"ไม่สามารถเจนภาพจาก Gemini Image ได้ ({last_err})"
+
+    canvas = bg_image.resize((1200, 1200), Image.Resampling.LANCZOS)
+    draw = ImageDraw.Draw(canvas)
+
+    if sample_pages:
+        p1 = sample_pages[0].convert("RGB")
+        pw, ph = 420, 540
+        p1_r = p1.resize((pw, ph), Image.Resampling.LANCZOS)
+        x1, y1 = 150, 390
+        canvas.paste(p1_r, (x1, y1))
+        draw.rectangle([x1 - 3, y1 - 3, x1 + pw + 3, y1 + ph + 3], outline=(40, 40, 40), width=3)
+
+        if len(sample_pages) > 1:
+            p2 = sample_pages[1].convert("RGB").resize((pw, ph), Image.Resampling.LANCZOS)
+            x2, y2 = 630, 390
+            canvas.paste(p2, (x2, y2))
+            draw.rectangle([x2 - 3, y2 - 3, x2 + pw + 3, y2 + ph + 3], outline=(40, 40, 40), width=3)
+
+    if logo_img is not None:
+        lg = logo_img.convert("RGBA")
+        lg.thumbnail((170, 170), Image.Resampling.LANCZOS)
+        canvas.paste(lg, (990, 35), mask=lg)
+
+    return canvas, "สร้างภาพปกด้วย Gemini Image สำเร็จ"
+
+
+def build_complete_tpt_listing(
+    api_key: str,
+    topic: str,
+    grade_level: str,
+    num_pages: int,
+    sample_summary: str = "",
+    model_name: str = "gemini-2.5-flash",
+) -> Dict[str, Any]:
+    client = genai.Client(api_key=api_key)
+    prompt = f"""
+Create a high-converting Teachers Pay Teachers (TpT) listing for a printable resource.
+Details:
+- Topic / Title hint: {topic}
+- Grade level: {grade_level}
+- Total pages: {num_pages}
+- Worksheet content summary: {sample_summary or "Practice pages with answer key"}
+
+Return STRICT JSON:
+{{
+  "title": "SEO-friendly title under 95 characters",
+  "hook": "1-2 punchy sentences grabbing teachers' attention",
+  "description": "engaging multi-paragraph teacher-facing description in English",
+  "whats_included": [
+    "{num_pages} printable US Letter pages",
+    "Complete Answer Key included",
+    "No-prep print and go format"
+  ],
+  "skills_and_outcomes": [
+    "Skill/outcome 1",
+    "Skill/outcome 2",
+    "Skill/outcome 3"
+  ],
+  "sub_areas": ["Sub Area 1", "Sub Area 2"],
+  "tags": ["tag1", "tag2"]
+}}
+Rules:
+- `sub_areas` max 3 items.
+- `tags` max 20 items, lowercase, concise TpT search keywords.
+"""
+    resp = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.5,
+        ),
+    )
+    raw = resp.text or "{}"
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", raw, re.DOTALL)
+        data = json.loads(m.group(0)) if m else {}
+
+    data["sub_areas"] = list(data.get("sub_areas", []))[:3]
+    data["tags"] = list(data.get("tags", []))[:20]
+    return data
+
+
+def render_single_page_tpt_listing_ui(
+    api_key: str,
+    topic: str,
+    grade_level: str,
+    num_pages: int,
+    sample_summary: str = "",
+) -> None:
+    st.subheader("TpT Listing Generator (ครบจบในหน้าเดียว)")
+    col_a, col_b = st.columns([2, 1])
+    with col_a:
+        custom_topic = st.text_input("หัวข้อ / คีย์เวิร์ดหลัก", value=topic, key="tpt_single_topic")
+    with col_b:
+        custom_grade = st.text_input("ระดับชั้น", value=grade_level, key="tpt_single_grade")
+
+    if st.button("สร้างข้อมูล Listing ครบชุด", type="primary", key="btn_gen_tpt_single"):
+        if not api_key:
+            st.error("กรุณากรอก Gemini API Key")
+        else:
+            with st.spinner("กำลังวิเคราะห์ใบงานและเรียบเรียง Listing..."):
+                st.session_state["tpt_single_data"] = build_complete_tpt_listing(
+                    api_key=api_key,
+                    topic=custom_topic,
+                    grade_level=custom_grade,
+                    num_pages=num_pages,
+                    sample_summary=sample_summary,
+                )
+
+    data = st.session_state.get("tpt_single_data")
+    if not data:
+        return
+
+    st.markdown("### 1. ชื่อสินค้า (Title) & คำโปรยดึงดูด (Hook)")
+    st.text_input("Title (SEO)", value=data.get("title", ""), key="tpt_out_title")
+    st.text_area("Hook / คำโปรยเปิดใจครู", value=data.get("hook", ""), height=75, key="tpt_out_hook")
+
+    st.markdown("### 2. รายละเอียดสินค้า (Description)")
+    st.text_area("Description", value=data.get("description", ""), height=180, key="tpt_out_desc")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("### 3. สิ่งที่ได้รับในชุด (What's Included)")
+        inc_text = "\n".join(f"- {x}" for x in data.get("whats_included", []))
+        st.text_area("What's Included", value=inc_text, height=140, key="tpt_out_inc")
+    with c2:
+        st.markdown("### 4. ทักษะและผลลัพธ์ที่ได้ (Skills & Outcomes)")
+        sk_text = "\n".join(f"- {x}" for x in data.get("skills_and_outcomes", []))
+        st.text_area("Skills & Outcomes", value=sk_text, height=140, key="tpt_out_skills")
+
+    st.markdown("### 5. Sub Areas (สูงสุด 3) & Tags (สูงสุด 20)")
+    st.write("**Sub Areas:**", ", ".join(data.get("sub_areas", [])) or "-")
+    st.text_input("Tags (คั่นด้วยจุลภาค)", value=", ".join(data.get("tags", [])), key="tpt_out_tags")
+
+
+def ai_edit_page_items(
+    api_key: str,
+    current_items: List[Dict[str, Any]],
+    instruction: str,
+    model_name: str = "gemini-2.5-flash",
+) -> List[Dict[str, Any]]:
+    client = genai.Client(api_key=api_key)
+    prompt = f"""
+Modify this worksheet page's problem items according to the teacher's instruction.
+Instruction: {instruction}
+
+Current items JSON:
+{json.dumps(current_items, ensure_ascii=False)}
+
+Keep the same item count and structure. Update `prompt` and `answer` accurately.
+Return STRICT JSON:
+{{
+  "items": [ ... ]
+}}
+"""
+    resp = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.4,
+        ),
+    )
+    raw = resp.text or "{}"
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", raw, re.DOTALL)
+        parsed = json.loads(m.group(0)) if m else {"items": current_items}
+    return parsed.get("items", current_items)
+
+
+def render_logo_and_cover_studio_ui(
+    api_key: str,
+    gh_manager: Any = None,
+    sample_pages: Optional[List[Image.Image]] = None,
+    default_title: str = "Math Practice Pack",
+    default_grade: str = "Grade 1-2",
+) -> None:
+    st.subheader("โลโก้ร้านถาวร & สร้างปกด้วย Gemini Image")
+
+    current_logo = load_logo_persistently(gh_manager=gh_manager)
+    col_l1, col_l2 = st.columns([1, 2])
+    with col_l1:
+        if current_logo is not None:
+            st.image(current_logo, caption="โลโก้ร้านที่ใช้งานอยู่", width=160)
+            if st.button("ลบโลโก้ถาวร", key="btn_clear_persistent_logo"):
+                clear_logo_persistently(gh_manager=gh_manager)
+                st.rerun()
+        else:
+            st.info("ยังไม่มีโลโก้ร้านที่บันทึกไว้")
+
+    with col_l2:
+        logo_up = st.file_uploader(
+            "อัปโหลดโลโก้ร้าน (บันทึกถาวรผ่าน GitHub + เครื่อง)",
+            type=["png", "jpg", "jpeg", "webp"],
+            key="persistent_logo_uploader",
+        )
+        if logo_up is not None and st.button("บันทึกโลโก้ถาวร", key="btn_save_persistent_logo"):
+            if save_logo_persistently(logo_up.getvalue(), gh_manager=gh_manager):
+                st.success("บันทึกโลโก้ถาวรเรียบร้อย!")
+                st.rerun()
+
+    st.divider()
+    c_t, c_g, c_s = st.columns(3)
+    with c_t:
+        cov_title = st.text_input("ชื่อชุดบนปก", value=default_title, key="cov_gen_title")
+    with c_g:
+        cov_grade = st.text_input("ระดับชั้นบนปก", value=default_grade, key="cov_gen_grade")
+    with c_s:
+        cov_style = st.selectbox(
+            "สไตล์ภาพปก",
+            ["Cute Pastel Classroom", "Modern Clean Minimalist", "Playful Kids Cartoon", "Nature & Woodland"],
+            key="cov_gen_style",
+        )
+
+    if st.button("เจนภาพปกด้วย Gemini Image", type="primary", key="btn_gen_real_cover"):
+        active_logo = load_logo_persistently(gh_manager=gh_manager)
+        with st.spinner("กำลังเจนภาพปกด้วย Gemini Image..."):
+            cover_img, msg = generate_real_cover_with_gemini(
+                api_key=api_key,
+                title=cov_title,
+                grade_level=cov_grade,
+                theme_style=cov_style,
+                sample_pages=sample_pages,
+                logo_img=active_logo,
+                aspect_ratio="1:1",
+            )
+        if cover_img is not None:
+            st.session_state["generated_gemini_cover"] = cover_img
+            st.success(msg)
+        else:
+            st.error(msg)
+
+    if isinstance(st.session_state.get("generated_gemini_cover"), Image.Image):
+        st.image(st.session_state["generated_gemini_cover"], caption="ภาพปกที่สร้างจาก Gemini Image", width=420)
+        buf = io.BytesIO()
+        st.session_state["generated_gemini_cover"].save(buf, format="PNG")
+        st.download_button(
+            "ดาวน์โหลดภาพปก (PNG)",
+            data=buf.getvalue(),
+            file_name="tpt_cover_gemini.png",
+            mime="image/png",
+        )
+
+
+def render_clone_worksheet_ui(api_key: str) -> None:
+    st.subheader("Clone Worksheet (ก็อปปี้รูปแบบจากใบงานต้นฉบับ)")
+    st.caption("อัปโหลดภาพใบงานต้นฉบับ -> วิเคราะห์กล่องโจทย์ -> ลบโจทย์เก่า -> เจนโจทย์ใหม่ + เฉลย -> Export PDF")
+
+    uploaded_file = st.file_uploader(
+        "อัปโหลดภาพใบงานต้นฉบับ (PNG / JPG)",
+        type=["png", "jpg", "jpeg", "webp"],
+        key="clone_src_uploader",
+    )
+    if not uploaded_file:
+        return
+
+    src_img = Image.open(uploaded_file).convert("RGB")
+    st.image(src_img, caption="ภาพใบงานต้นฉบับ", width=360)
+
+    if st.button("1. วิเคราะห์ตำแหน่งโจทย์และลบโจทย์เก่า", key="btn_clone_analyze"):
+        if not api_key:
+            st.error("กรุณากรอก Gemini API Key ก่อน")
+        else:
+            with st.spinner("กำลังให้ Gemini Vision วิเคราะห์พิกัดโจทย์..."):
+                layout = analyze_worksheet_layout(src_img, api_key=api_key)
+                clean_tpl = create_clean_template(src_img, layout)
+                st.session_state["clone_layout"] = layout
+                st.session_state["clone_clean_tpl"] = clean_tpl
+
+    layout = st.session_state.get("clone_layout")
+    clean_tpl = st.session_state.get("clone_clean_tpl")
+
+    if layout and clean_tpl:
+        st.success(
+            f"ตรวจพบโจทย์ {len(layout.get('items', []))} ข้อ | ประเภท: {layout.get('worksheet_type', '-')}"
+        )
+        st.image(clean_tpl, caption="แม่แบบที่ลบโจทย์เก่าออกแล้ว", width=360)
+
+        col1, col2 = st.columns(2)
+        with col1:
+            num_pages = st.number_input("จำนวนหน้าใบงานใหม่", min_value=1, max_value=30, value=5, key="clone_num_pages")
+        with col2:
+            include_ans_key = st.checkbox("สร้างหน้าเฉลย (Answer Key) ต่อท้าย", value=True, key="clone_inc_key")
+
+        extra_inst = st.text_input(
+            "คำสั่งเพิ่มเติมสำหรับโจทย์ใหม่ (เช่น เปลี่ยนเป็นตัวเลขไม่เกิน 50 หรือธีมสัตว์)",
+            key="clone_extra_inst",
+        )
+
+        if st.button("2. สร้างชุดใบงานใหม่ & Export PDF", type="primary", key="btn_clone_generate"):
+            with st.spinner("กำลังเจนโจทย์ใหม่และวาดทับลงแม่แบบ..."):
+                pages_probs = generate_cloned_problems(
+                    layout_data=layout,
+                    num_pages=int(num_pages),
+                    api_key=api_key,
+                    custom_instruction=extra_inst,
+                )
+                rendered_pages: List[Image.Image] = []
+                for idx, p_probs in enumerate(pages_probs, start=1):
+                    rendered_pages.append(
+                        render_cloned_page(
+                            clean_template=clean_tpl,
+                            layout_data=layout,
+                            page_problems=p_probs,
+                            is_answer_key=False,
+                            page_label=f"Page {idx}",
+                        )
+                    )
+                if include_ans_key:
+                    for idx, p_probs in enumerate(pages_probs, start=1):
+                        rendered_pages.append(
+                            render_cloned_page(
+                                clean_template=clean_tpl,
+                                layout_data=layout,
+                                page_problems=p_probs,
+                                is_answer_key=True,
+                                page_label=f"Answer Key - Page {idx}",
+                            )
+                        )
+
+                pdf_bytes = export_cloned_pdf(rendered_pages, dpi=200)
+                st.session_state["clone_rendered_pages"] = rendered_pages
+                st.session_state["clone_pdf_bytes"] = pdf_bytes
+                st.session_state["clone_pages_probs"] = pages_probs
+
+    if st.session_state.get("clone_pdf_bytes"):
+        st.download_button(
+            label="ดาวน์โหลดไฟล์ PDF (US Letter 8.5\" x 11\")",
+            data=st.session_state["clone_pdf_bytes"],
+            file_name="cloned_worksheet_pack.pdf",
+            mime="application/pdf",
+            type="primary",
+        )
+        preview_list = st.session_state.get("clone_rendered_pages", [])
+        if preview_list:
+            st.image(preview_list[0], caption="ตัวอย่างหน้าแรกที่สร้างเสร็จ", width=360)
+
+
+def render_qa_audit_ui(
+    api_key: str,
+    pages_items: Optional[List[List[Dict[str, str]]]] = None,
+    sample_images: Optional[List[Image.Image]] = None,
+    title: str = "",
+    description: str = "",
+    grade_level: str = "",
+) -> None:
+    st.subheader("QA & Sales Audit (ตรวจคุณภาพและวิเคราะห์ความพร้อมขาย)")
+
+    items_to_check = pages_items or st.session_state.get("clone_pages_probs") or []
+    imgs_to_check = sample_images or st.session_state.get("clone_rendered_pages") or []
+
+    if st.button("เริ่มตรวจสอบคุณภาพทั้งหมด", type="primary", key="btn_run_qa_audit"):
+        rule_res = audit_problems_rule_based(items_to_check) if items_to_check else {
+            "rule_score": 100,
+            "total_problems": 0,
+            "checked_math": 0,
+            "math_errors": 0,
+            "duplicate_count": 0,
+            "issues": [],
+        }
+        img_issues = audit_images_rule_based(imgs_to_check) if imgs_to_check else []
+
+        ai_res = None
+        if api_key:
+            with st.spinner("กำลังตรวจสมการ ตัวเลขซ้ำ คุณภาพภาพ และประเมินความน่าขายด้วย AI..."):
+                ai_res = audit_with_gemini(
+                    api_key=api_key,
+                    title=title,
+                    description=description,
+                    grade_level=grade_level,
+                    num_pages=len(imgs_to_check) or len(items_to_check),
+                    sample_images=imgs_to_check[:3],
+                    rule_summary={**rule_res, "image_issues": img_issues},
+                )
+
+        st.session_state["qa_rule_res"] = rule_res
+        st.session_state["qa_img_issues"] = img_issues
+        st.session_state["qa_ai_res"] = ai_res
+
+    rule_res = st.session_state.get("qa_rule_res")
+    if not rule_res:
+        return
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("คะแนนตรวจกฎ (Rule Score)", f"{rule_res.get('rule_score', 0)}/100")
+    c2.metric("ตรวจสมการคณิตศาสตร์", rule_res.get("checked_math", 0))
+    c3.metric("เฉลยคลาดเคลื่อน", rule_res.get("math_errors", 0))
+    c4.metric("โจทย์ซ้ำกัน", rule_res.get("duplicate_count", 0))
+
+    all_rule_issues = list(rule_res.get("issues", [])) + list(st.session_state.get("qa_img_issues", []))
+    if all_rule_issues:
+        st.markdown("### รายการข้อบกพร่องที่ตรวจพบจากระบบ")
+        for iss in all_rule_issues:
+            icon = "🔴" if iss.get("severity") == "error" else "🟡"
+            st.write(f"{icon} **[{iss.get('location')}]** {iss.get('message')}")
+    else:
+        st.success("ไม่พบข้อบกพร่องจากการตรวจกฎอัตโนมัติ!")
+
+    ai_res = st.session_state.get("qa_ai_res")
+    if ai_res:
+        st.markdown("### การประเมินความพร้อมวางขายโดย AI")
+        m1, m2 = st.columns(2)
+        m1.metric("คะแนนความน่าขาย (Sellability)", f"{ai_res.get('sellability_score', 0)}/100")
+        m2.metric("ราคาแนะนำ (Suggested Price)", ai_res.get("suggested_price_usd", "$3.00"))
+        st.info(f"**สถานะ:** {ai_res.get('readiness_verdict', '-')}")
+
+        for d in ai_res.get("defects_to_fix", []):
+            st.warning(f"**[{d.get('severity', 'medium').upper()}]** {d.get('issue')} -> *วิธีแก้: {d.get('fix_action')}*")
