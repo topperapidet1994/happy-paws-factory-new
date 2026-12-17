@@ -19,29 +19,44 @@ DEFAULT_CLONER_MODEL = "gemini-3.5-flash-lite"
 # 1. Helper: โหลดฟอนต์และคำนวณขนาดให้พอดีกับกรอบสล็อต
 # ---------------------------------------------------------
 def _load_font(font_path: Optional[str], size: int) -> ImageFont.FreeTypeFont:
-    candidates = []
+    target_size = max(12, int(size))
+    candidates: List[str] = []
     if font_path and os.path.exists(font_path):
         candidates.append(font_path)
     candidates.extend([
         "fonts/Fredoka-SemiBold.ttf",
+        "fonts/Fredoka-Bold.ttf",
         "fonts/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
         "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/calibrib.ttf",
         "C:/Windows/Fonts/comicbd.ttf",
     ])
     for path in candidates:
         if os.path.exists(path):
             try:
-                return ImageFont.truetype(path, size)
+                f = ImageFont.truetype(path, target_size)
+                # ยืนยันว่าฟอนต์ขยายขนาดได้จริง (บาง environment โหลด truetype แล้ว size ไม่เปลี่ยน)
+                test_box = f.getbbox("Ag0")
+                if test_box and (test_box[3] - test_box[1]) >= max(8, int(target_size * 0.45)):
+                    return f
             except Exception:
                 pass
-    return ImageFont.load_default()
+
+    default_font = ImageFont.load_default()
+    if hasattr(default_font, "font_variant"):
+        try:
+            return default_font.font_variant(size=target_size)
+        except Exception:
+            pass
+    return default_font
 
 
-def _pt_to_px(pt_size: float, dpi: int = 200, boost: float = 1.65) -> int:
-    """แปลงขนาดพอยต์ (เช่น 20 สำหรับหัวข้อ, 18 สำหรับโจทย์) เป็นพิกเซลให้เด่นอ่านง่ายบนใบงาน"""
-    return max(16, int(round(float(pt_size) * (max(72, int(dpi)) / 72.0) * boost)))
+def _pt_to_px(pt_size: float, dpi: int = 200, boost: float = 2.6) -> int:
+    """แปลงขนาดพอยต์ (เช่น 20 สำหรับหัวข้อ, 18 สำหรับโจทย์) เป็นพิกเซลให้เด่นชัดบนหน้ากระดาษ"""
+    return max(24, int(round(float(pt_size) * (max(72, int(dpi)) / 72.0) * boost)))
 
 
 def _draw_centered_text(
@@ -62,7 +77,7 @@ def _draw_centered_text(
         tw = bbox[2] - bbox[0]
         if tw > max_width and getattr(use_font, "size", None):
             ratio = max_width / max(1.0, float(tw))
-            new_sz = max(14, int(float(use_font.size) * ratio))
+            new_sz = max(18, int(float(use_font.size) * ratio))
             font_path = getattr(use_font, "path", None)
             use_font = _load_font(font_path, new_sz)
 
@@ -82,19 +97,19 @@ def fit_font_to_target_height(
     font_path: Optional[str] = None,
 ) -> ImageFont.FreeTypeFont:
     """ปรับขนาดฟอนต์ให้สูงเท่ากับตัวเลขต้นฉบับในภาพจริง (target_height_px) และไม่ล้นความกว้างช่อง"""
-    desired_h = max(12, int(target_height_px))
+    desired_h = max(16, int(target_height_px))
     best_font = _load_font(font_path, desired_h)
-    probe = _load_font(font_path, 40)
+    probe = _load_font(font_path, 48)
     pb = draw.textbbox((0, 0), text or "0", font=probe)
     probe_h = max(1, pb[3] - pb[1])
-    est_size = max(12, min(180, int(round(40.0 * (desired_h / probe_h)))))
+    est_size = max(16, min(200, int(round(48.0 * (desired_h / probe_h)))))
 
-    for sz in range(est_size + 4, 11, -1):
+    for sz in range(est_size + 4, 14, -1):
         f = _load_font(font_path, sz)
         bb = draw.textbbox((0, 0), text or "0", font=f)
         th = bb[3] - bb[1]
         tw = bb[2] - bb[0]
-        if th <= int(desired_h * 1.08) and tw <= max(14, max_width_px):
+        if th <= int(desired_h * 1.08) and tw <= max(16, max_width_px):
             return f
     return best_font
 
@@ -105,14 +120,14 @@ def _fit_text_font(
     box_w: int,
     box_h: int,
     font_path: Optional[str] = None,
-    min_size: int = 24,
-    max_size: int = 120,
+    min_size: int = 32,
+    max_size: int = 140,
     font_scale: float = 1.15,
 ) -> ImageFont.FreeTypeFont:
     """คำนวณขนาดฟอนต์ให้ใหญ่และชัดเจนพอดีกับกรอบสล็อต"""
     scale = max(0.5, float(font_scale))
-    target_w = max(20, int(box_w * 1.25 * scale))
-    target_h = max(20, int(box_h * 1.35 * scale))
+    target_w = max(24, int(box_w * 1.25 * scale))
+    target_h = max(24, int(box_h * 1.35 * scale))
     upper = max(min_size, min(max_size, int(max(target_h, target_w * 0.9) * scale)))
     for size in range(upper, min_size - 1, -2):
         font = _load_font(font_path, size)
@@ -194,10 +209,6 @@ def scan_worksheet_slots_exact(
     expected_slots_per_row: int = 5,
     blank_indices: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
-    """
-    สแกนภาพใบงานจริงเพื่อหาตำแหน่งแถวโจทย์, ไอคอนด้านซ้าย, แต่ละช่อง (1..N)
-    และวัดความสูงตัวเลขต้นฉบับ (median_digit_height_px) เพื่อให้ขนาดตัวเลขใหม่เท่าต้นฉบับ
-    """
     rgb = image.convert("RGB")
     img_w, img_h = rgb.size
     arr = np.array(rgb, dtype=np.uint8)
@@ -375,10 +386,6 @@ def scan_detected_elements_layout(
     image: Image.Image,
     blank_right_boxes: bool = True,
 ) -> Dict[str, Any]:
-    """
-    สแกนหาชิ้นส่วนจริงในภาพก่อน แล้วจึงกำหนดกรอบจากตำแหน่งที่ตรวจพบจริง
-    ไม่ใช้พิกัดตารางฟิกตายตัว
-    """
     rgb = image.convert("RGB")
     img_w, img_h = rgb.size
     arr = np.array(rgb, dtype=np.uint8)
@@ -433,7 +440,6 @@ def scan_detected_elements_layout(
                 raw_boxes.append((min_x, min_y, max_x + 1, max_y + 1))
 
     body_boxes = [b for b in raw_boxes if ((b[1] + b[3]) / 2.0) > img_h * 0.17]
-
     body_boxes.sort(key=lambda b: ((b[1] + b[3]) / 2.0, b[0]))
     row_clusters: List[List[Tuple[int, int, int, int]]] = []
     row_y_centers: List[float] = []
@@ -527,10 +533,6 @@ def build_grid_slot_layout(
     has_image_slot_per_row: bool = False,
     image_col_width_ratio: float = 0.14,
 ) -> Dict[str, Any]:
-    """
-    สร้างโครงสร้าง layout แบบกำหนดกรอบสล็อตเองโดยไม่ใช้ AI
-    blank_indices: ตำแหน่งช่อง (เริ่มที่ 1) ที่เว้นว่างให้นักเรียนเติม เช่น [2, 4]
-    """
     blanks = set(blank_indices or [2, 4])
     g_ymin, g_xmin, g_ymax, g_xmax = grid_box_norm
     total_h = g_ymax - g_ymin
@@ -592,7 +594,6 @@ def generate_problems_no_ai(
     step: int = 1,
     seed: Optional[int] = None,
 ) -> List[List[Dict[str, Any]]]:
-    """สุ่มโจทย์ใหม่และเฉลยตามกติกา Python โดยไม่พึ่ง AI"""
     rng = random.Random(seed)
     items = layout_data.get("items", [])
     pages: List[List[Dict[str, Any]]] = []
@@ -652,7 +653,6 @@ def generate_problems_no_ai(
 
 
 def draw_debug_slots(base_img: Image.Image, layout_data: Dict[str, Any]) -> Image.Image:
-    """วาดกรอบสล็อตและกรอบรูปภาพทับบนภาพเพื่อตรวจสอบตำแหน่ง"""
     canvas = base_img.copy().convert("RGB")
     draw = ImageDraw.Draw(canvas)
     w, h = canvas.size
@@ -683,7 +683,6 @@ def erase_slots_and_images(
     layout_data: Dict[str, Any],
     erase_images: bool = False,
 ) -> Image.Image:
-    """ลบเฉพาะช่องตัวเลขที่ไม่ใช่ช่องว่างและ/หรือกรอบรูปภาพแบบไม่ใช้ AI"""
     return create_clean_template(
         original_image=original_img,
         layout_data=layout_data,
@@ -703,7 +702,6 @@ def render_page_no_ai(
     offset_y: int = 0,
     font_scale: float = 1.15,
 ) -> Image.Image:
-    """เรนเดอร์หน้าใบงานด้วยโหมดกำหนดสล็อตแบบไม่ใช้ AI พร้อมรองรับ offset แกน X/Y"""
     per_item = len(layout_data.get("items", []))
     offsets: Dict[str, Tuple[int, int]] = {}
     for idx, it in enumerate(layout_data.get("items", [])):
@@ -725,7 +723,6 @@ def render_page_no_ai(
 
 
 def pages_to_us_letter_pdf(pages: List[Image.Image], dpi: int = 200) -> bytes:
-    """แปลงรายการหน้าภาพเป็นไฟล์ PDF ขนาด US Letter (8.5" x 11")"""
     return export_cloned_pdf(pages=pages, dpi=dpi)
 
 
@@ -741,7 +738,6 @@ def analyze_worksheet_layout(
         raise ValueError("ไม่พบ Gemini API Key กรุณากรอก API Key ในแถบด้านซ้ายก่อนใช้งาน")
 
     client = genai.Client(api_key=str(api_key).strip())
-
     prompt = """
 Analyze this printable worksheet image carefully in slot-based mode.
 For each problem row/card on the worksheet, identify:
@@ -772,39 +768,22 @@ Return STRICT JSON with this exact schema:
     }
   ]
 }
-
-Rules:
-- All coordinates MUST be normalized integers from 0 to 1000: [ymin, xmin, ymax, xmax].
-- `slots` must cover each individual number/blank position tightly so new numbers sit centered in their exact slot.
-- Set `image_box` to null if the item has no separate icon/illustration box.
-- Do NOT include page title, Name/Date header, or top instructions in `items`.
 """
-
-    try:
-        response = _call_gemini_with_fallback(
-            client=client,
-            contents=[image.convert("RGB"), prompt],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.1,
-            ),
-            preferred_model=model_name,
-        )
-    except Exception as e:
-        raise RuntimeError(
-            f"เรียก Gemini Vision ไม่สำเร็จ (ตรวจสอบ API Key, Quota หรือชื่อโมเดล): {e}"
-        ) from e
-
+    response = _call_gemini_with_fallback(
+        client=client,
+        contents=[image.convert("RGB"), prompt],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.1,
+        ),
+        preferred_model=model_name,
+    )
     raw_text = response.text or "{}"
     try:
         data = json.loads(raw_text)
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", raw_text, re.DOTALL)
-        if match:
-            data = json.loads(match.group(0))
-        else:
-            raise ValueError("ไม่สามารถอ่านผลลัพธ์ JSON จาก Gemini Vision ได้")
-
+        data = json.loads(match.group(0)) if match else {}
     if "items" not in data or not isinstance(data["items"], list):
         data["items"] = []
     return data
@@ -825,7 +804,6 @@ def erase_region_smooth(
     y1 = max(0, y1 - pad)
     x2 = min(w, x2 + pad)
     y2 = min(h, y2 + pad)
-
     if x2 <= x1 or y2 <= y1:
         return
 
@@ -844,10 +822,7 @@ def erase_region_smooth(
         samples = np.vstack(ring_samples).astype(np.float32)
         lum = samples.mean(axis=1)
         bright = samples[lum >= np.percentile(lum, 65)]
-        if len(bright) > 0:
-            fill_rgb = np.median(bright, axis=0).astype(np.uint8)
-        else:
-            fill_rgb = np.median(samples, axis=0).astype(np.uint8)
+        fill_rgb = np.median(bright if len(bright) > 0 else samples, axis=0).astype(np.uint8)
     else:
         fill_rgb = np.array([255, 255, 255], dtype=np.uint8)
 
@@ -857,8 +832,7 @@ def erase_region_smooth(
 
     region = img_arr[y1:y2, x1:x2].astype(np.float32)
     bg_lum = float(fill_rgb.mean())
-    reg_lum = region.mean(axis=2)
-    mask = reg_lum < (bg_lum - 12.0)
+    mask = region.mean(axis=2) < (bg_lum - 12.0)
     if np.any(mask):
         region[mask] = fill_rgb.astype(np.float32)
         img_arr[y1:y2, x1:x2] = np.clip(region, 0, 255).astype(np.uint8)
@@ -923,24 +897,17 @@ def generate_cloned_problems(
         }
         for it in items[:4]
     ]
-    worksheet_type = layout_data.get("worksheet_type", "worksheet problem")
-    difficulty = layout_data.get("difficulty_notes", "")
-
     client = genai.Client(api_key=str(api_key).strip())
     prompt = f"""
 Generate {num_pages} NEW unique worksheet pages matching this exact slot layout:
-- Type: {worksheet_type}
-- Difficulty / Pattern notes: {difficulty}
+- Type: {layout_data.get("worksheet_type", "worksheet problem")}
+- Difficulty / Pattern notes: {layout_data.get("difficulty_notes", "")}
 - Problems per page: {per_page}
 - Slots per item: {slots_per_item}
 - Reference items: {json.dumps(sample_items, ensure_ascii=False)}
 {f"- Extra teacher instruction: {custom_instruction}" if custom_instruction else ""}
 
-Rules:
-1. For each item on each page, return `slot_values` (list of strings matching slot count; "" for blank slots) and `slot_answers` (list of strings for full answer key).
-2. Also return `prompt` and `answer` summaries for compatibility.
-3. Ensure NO duplicate items within the same page and vary values across pages.
-4. Return STRICT JSON:
+Return STRICT JSON:
 {{
   "pages": [
     [
@@ -954,22 +921,15 @@ Rules:
   ]
 }}
 """
-
-    try:
-        response = _call_gemini_with_fallback(
-            client=client,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.6,
-            ),
-            preferred_model=model_name,
-        )
-    except Exception as e:
-        raise RuntimeError(
-            f"เรียก Gemini เจนโจทย์ใหม่ไม่สำเร็จ (ตรวจสอบ API Key, Quota หรือชื่อโมเดล): {e}"
-        ) from e
-
+    response = _call_gemini_with_fallback(
+        client=client,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.6,
+        ),
+        preferred_model=model_name,
+    )
     raw_text = response.text or "{}"
     try:
         data = json.loads(raw_text)
@@ -991,7 +951,6 @@ Rules:
                 "slot_answers": [str(x) for x in (src_it.get("slot_answers") or [])],
             })
         normalized_pages.append(page_items)
-
     return normalized_pages
 
 
@@ -1011,10 +970,6 @@ def render_cloned_page(
     slot_offsets: Optional[Dict[str, Tuple[int, int]]] = None,
     font_scale: float = 1.15,
 ) -> Image.Image:
-    """
-    วาดตัวเลขใหม่ลงกึ่งกลางแต่ละ slot โดยใช้ขนาดให้ใกล้เคียงความสูงตัวเลขต้นฉบับ
-    และเรียงสล็อตตามแนวนอนเพื่อให้ตำแหน่งตรงกับแถวเดิม
-    """
     img = clean_template.copy().convert("RGB")
     draw = ImageDraw.Draw(img)
     img_w, img_h = img.size
@@ -1022,11 +977,10 @@ def render_cloned_page(
     offsets = slot_offsets or {}
     scanned_digit_h = layout_data.get("target_digit_height_px")
 
-    # กำหนดสเกลอ้างอิงให้ตัวเลขโจทย์เด่นสมส่วน (ขนาดฐาน ~18pt)
-    base_prob_px = _pt_to_px(18, dpi=max(120, int(round(img_h / 11.0))), boost=1.45)
-    slot_max_font = max(base_prob_px, int(img_h * 0.036))
-    slot_min_font = max(base_prob_px, int(img_h * 0.018))
-    box_max_font = max(base_prob_px, int(img_h * 0.042))
+    base_prob_px = _pt_to_px(18, dpi=max(120, int(round(img_h / 11.0))), boost=2.2)
+    slot_max_font = max(base_prob_px, int(img_h * 0.04))
+    slot_min_font = max(base_prob_px, int(img_h * 0.022))
+    box_max_font = max(base_prob_px, int(img_h * 0.045))
 
     for idx, item in enumerate(items):
         if idx >= len(page_problems):
@@ -1165,7 +1119,7 @@ def render_cloned_page(
                     )
 
     if page_label:
-        badge_font = _load_font(font_path, max(18, int(img_h * 0.018)))
+        badge_font = _load_font(font_path, max(22, int(img_h * 0.02)))
         draw.text(
             (int(img_w * 0.03), int(img_h * 0.015)),
             page_label,
@@ -1184,14 +1138,10 @@ def analyze_worksheet_pattern(
     api_key: Optional[str] = None,
     model_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    วิเคราะห์รูปแบบของใบงานต้นฉบับ เพื่อถอดกติกาการสร้างใบงานใหม่
-    หากไม่มี api_key หรือเรียก AI ไม่ได้ จะถอยกลับไปวิเคราะห์เชิงโครงสร้างจากภาพอัตโนมัติ
-    """
     fallback_pattern = {
         "worksheet_title": "Number Sequence Practice",
         "grade_level": "Kindergarten - Grade 1",
-        "activity_type": "sequence",  # sequence | addition | subtraction | count_match
+        "activity_type": "sequence",
         "items_per_page": 6,
         "slots_per_item": 5,
         "blank_positions": [3, 5],
@@ -1221,10 +1171,6 @@ Return STRICT JSON:
   "step": 1,
   "instructions": "short student direction"
 }
-Rules:
-- `items_per_page` between 4 and 10.
-- `slots_per_item` between 3 and 7.
-- `blank_positions` are 1-based indices within `slots_per_item`.
 """
         resp = _call_gemini_with_fallback(
             client=client,
@@ -1270,7 +1216,6 @@ def generate_fresh_items_from_pattern(
     num_pages: int = 5,
     seed: Optional[int] = None,
 ) -> List[List[Dict[str, Any]]]:
-    """สร้างชุดโจทย์และเฉลยใหม่ตามรูปแบบที่วิเคราะห์ได้ โดยไม่ซ้ำกันในแต่ละหน้า"""
     rng = random.Random(seed)
     activity = str(pattern.get("activity_type", "sequence")).lower()
     items_per_page = max(1, int(pattern.get("items_per_page", 6)))
@@ -1347,7 +1292,7 @@ def render_fresh_worksheet_page(
 ) -> Image.Image:
     """
     วาดหน้าใบงานใหม่ลงหน้ากระดาษ US Letter (8.5" x 11")
-    กำหนดขนาดหัวข้อ = 20 และโจทย์ = 18 ให้เด่นชัดเจนและจัดกึ่งกลางสมส่วนในทุกใบงาน
+    กำหนดขนาดหัวข้อ = 20 และโจทย์ = 18 ให้ชัดเจนและจัดกึ่งกลางสมส่วนในทุกใบงาน
     """
     w = int(8.5 * dpi)
     h = int(11.0 * dpi)
@@ -1357,10 +1302,10 @@ def render_fresh_worksheet_page(
     margin_x = int(w * 0.06)
     top_y = int(h * 0.04)
 
-    # กำหนดขนาดหัวข้อ (20) และโจทย์ (18) พร้อมสเกลให้เด่นชัดและสมส่วนบนหน้ากระดาษ
-    title_px = _pt_to_px(20, dpi=dpi, boost=1.75)
-    problem_px = _pt_to_px(18, dpi=dpi, boost=1.75)
-    sub_px = _pt_to_px(12, dpi=dpi, boost=1.45)
+    # กำหนดขนาดตาม 20 (หัวข้อ) และ 18 (โจทย์) พร้อมสเกลให้เด่นชัดอ่านง่ายบนหน้าใบงานพิมพ์
+    title_px = _pt_to_px(20, dpi=dpi, boost=2.4)
+    problem_px = _pt_to_px(18, dpi=dpi, boost=2.4)
+    sub_px = _pt_to_px(13, dpi=dpi, boost=1.9)
 
     title_str = str(pattern.get("worksheet_title") or "Math Practice Worksheet").strip()
     if is_answer_key:
@@ -1371,7 +1316,6 @@ def render_fresh_worksheet_page(
     item_font = _load_font(font_path, problem_px)
     slot_font = _load_font(font_path, problem_px)
 
-    # กรอบนอกของใบงาน
     draw.rounded_rectangle(
         [margin_x, top_y, w - margin_x, h - top_y],
         radius=24,
@@ -1379,11 +1323,10 @@ def render_fresh_worksheet_page(
         width=4,
     )
 
-    # หัวข้ออยู่ตรงกลางแนวนอนเสมอ และปรับขนาดอัตโนมัติหากยาวเกินขอบกรอบ
     tb = draw.textbbox((0, 0), title_str, font=title_font)
     tw, th = tb[2] - tb[0], tb[3] - tb[1]
     max_title_w = (w - 2 * margin_x) - 80
-    title_center_y = top_y + max(36, int(th * 0.75))
+    title_center_y = top_y + max(42, int(th * 0.78))
     _draw_centered_text(
         draw=draw,
         text=title_str,
@@ -1394,7 +1337,7 @@ def render_fresh_worksheet_page(
         max_width=max_title_w,
     )
 
-    cursor_y = int(title_center_y + th / 2.0 + max(24, int(h * 0.015)))
+    cursor_y = int(title_center_y + th / 2.0 + max(28, int(h * 0.016)))
     if not is_answer_key:
         draw.text(
             (margin_x + 32, cursor_y),
@@ -1402,17 +1345,16 @@ def render_fresh_worksheet_page(
             fill=(55, 55, 55),
             font=sub_font,
         )
-        cursor_y += sub_px + max(16, int(h * 0.008))
+        cursor_y += sub_px + max(18, int(h * 0.009))
 
     inst_str = str(pattern.get("instructions") or "Complete each item carefully.").strip()
     draw.text((margin_x + 32, cursor_y), inst_str, fill=(40, 40, 40), font=sub_font)
 
-    div_y = cursor_y + sub_px + max(18, int(h * 0.01))
+    div_y = cursor_y + sub_px + max(20, int(h * 0.011))
     draw.line([margin_x + 20, div_y, w - margin_x - 20, div_y], fill=(175, 195, 185), width=3)
 
-    # โซนโจทย์แต่ละข้อ จัดสมส่วนทั้งหน้า
-    footer_zone_h = sub_px + max(36, int(h * 0.02))
-    body_top = div_y + max(20, int(h * 0.012))
+    footer_zone_h = sub_px + max(42, int(h * 0.022))
+    body_top = div_y + max(22, int(h * 0.012))
     body_bottom = h - top_y - footer_zone_h
     n_items = max(1, len(page_items))
     row_h = (body_bottom - body_top) / n_items
@@ -1434,7 +1376,7 @@ def render_fresh_worksheet_page(
         _draw_centered_text(
             draw=draw,
             text=q_label,
-            center_x=margin_x + 38 + q_w / 2.0,
+            center_x=margin_x + 42 + q_w / 2.0,
             center_y=(ry1 + ry2) / 2.0,
             font=item_font,
             fill=(30, 30, 30),
@@ -1449,7 +1391,7 @@ def render_fresh_worksheet_page(
                 _draw_centered_text(
                     draw=draw,
                     text=txt,
-                    center_x=margin_x + 115 + p_w / 2.0,
+                    center_x=margin_x + 125 + p_w / 2.0,
                     center_y=(ry1 + ry2) / 2.0,
                     font=slot_font,
                     fill=(210, 35, 42) if is_answer_key else (25, 25, 25),
@@ -1460,8 +1402,8 @@ def render_fresh_worksheet_page(
         slots_x1 = margin_x + int((w - 2 * margin_x) * 0.13)
         slots_x2 = w - margin_x - int((w - 2 * margin_x) * 0.035)
         step_x = (slots_x2 - slots_x1) / len(slots)
-        box_w = max(84, int(step_x * 0.74))
-        box_h = max(66, min(int((ry2 - ry1) * 0.68), 116))
+        box_w = max(92, int(step_x * 0.76))
+        box_h = max(76, min(int((ry2 - ry1) * 0.72), 132))
         cy = (ry1 + ry2) / 2.0
 
         for s_i, val in enumerate(slots):
@@ -1488,7 +1430,7 @@ def render_fresh_worksheet_page(
                     center_y=cy,
                     font=slot_font,
                     fill=txt_col,
-                    max_width=box_w * 0.85,
+                    max_width=box_w * 0.88,
                 )
 
     grade_txt = str(pattern.get("grade_level") or "").strip()
