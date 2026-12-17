@@ -34,6 +34,16 @@ from gemini_studio_qa import (
     test_and_cache_gemini_connection,
     verify_worksheet_packet,
 )
+from studio_pro_features import (
+    save_logo_persistently,
+    load_logo_persistently,
+    clear_logo_persistently,
+    generate_real_cover_with_gemini,
+    render_single_page_tpt_listing_ui,
+    ai_edit_page_items,
+    render_clone_worksheet_ui,
+    render_qa_audit_ui,
+)
 
 try:
     from google import genai
@@ -1024,6 +1034,12 @@ def _save_persistent_logo_bytes(raw_bytes: bytes) -> bool:
             "logo_removed": False,
             "logo_b64": base64.b64encode(bytes(raw_bytes)).decode("ascii"),
         })
+        gh_mgr = _get_github_manager(folder="assets")
+        if gh_mgr is not None:
+            try:
+                gh_mgr.upload_file("store_logo.png", bytes(raw_bytes), folder="assets", message="Update persistent store logo")
+            except Exception:
+                pass
         return True
     except Exception:
         return False
@@ -1039,6 +1055,64 @@ def _clear_persistent_logo():
         "logo_removed": True,
         "logo_b64": "",
     })
+    gh_mgr = _get_github_manager(folder="assets")
+    if gh_mgr is not None:
+        try:
+            gh_mgr.delete_file("assets/store_logo.png", message="Remove persistent store logo")
+        except Exception:
+            pass
+
+
+def _load_persistent_logo_bytes() -> bytes | None:
+    persisted = _load_persisted_state()
+    if persisted.get("logo_removed") is True:
+        return None
+
+    try:
+        if PERSISTENT_LOGO_FILE.exists() and PERSISTENT_LOGO_FILE.stat().st_size > 100:
+            return PERSISTENT_LOGO_FILE.read_bytes()
+    except Exception:
+        pass
+
+    b64_str = str(persisted.get("logo_b64") or "").strip()
+    if b64_str:
+        try:
+            decoded = base64.b64decode(b64_str.encode("ascii"))
+            if len(decoded) > 100:
+                PERSISTENT_LOGO_DIR.mkdir(parents=True, exist_ok=True)
+                PERSISTENT_LOGO_FILE.write_bytes(decoded)
+                return decoded
+        except Exception:
+            pass
+
+    gh_mgr = _get_github_manager(folder="assets")
+    if gh_mgr is not None:
+        try:
+            files = gh_mgr.list_files(folder="assets")
+            for f_item in files:
+                if f_item.get("name") == "store_logo.png" and f_item.get("download_url"):
+                    with urllib.request.urlopen(f_item["download_url"], timeout=15) as resp:
+                        data = resp.read()
+                    if len(data) > 100:
+                        PERSISTENT_LOGO_DIR.mkdir(parents=True, exist_ok=True)
+                        PERSISTENT_LOGO_FILE.write_bytes(data)
+                        _save_persisted_state({"logo_b64": base64.b64encode(data).decode("ascii")})
+                        return data
+        except Exception:
+            pass
+
+    for cand in DEFAULT_LOGO_CANDIDATES:
+        try:
+            if cand.exists() and cand.is_file():
+                data = cand.read_bytes()
+                if len(data) > 100:
+                    _save_persistent_logo_bytes(data)
+                    return data
+        except Exception:
+            continue
+
+    return None
+
 
 
 def _load_persistent_logo_bytes() -> bytes | None:
@@ -2892,7 +2966,10 @@ section_labels = [
     "⚡ พรีวิว 1 ใบ (ฟอนต์/ภาพ/กรอบเร็ว)",
     "📄 พรีวิวทุกหน้า & เฉลย",
     "🛍️ ชื่อเรื่อง & รายละเอียดมาตรฐาน TpT",
+    "🧬 Clone Worksheet (ก็อปปี้ต้นฉบับ)",
+    "🩺 QA & Sales Audit (ตรวจก่อนขาย)",
 ]
+
 if "current_section" not in st.session_state:
     st.session_state["current_section"] = section_labels[0]
 
@@ -2975,11 +3052,38 @@ if selected_section == section_labels[0]:
                 st.session_state.pop("std_art_cache_key", None)
                 st.rerun()
         with b_ai2:
-            if st.button("↩️ ใช้ปกจัดวางในเครื่อง", use_container_width=True, key="reset_local_cover_btn"):
-                st.session_state["ai_cover_png_bytes"] = None
-                st.session_state["ai_cover_msg"] = "กลับไปใช้ปก 1:1 ที่เรนเดอร์ในเครื่อง (อยู่หน้าเดิมแล้ว)"
+                   if st.button("✨ เจนพื้นหลังปกด้วย Gemini Image (ของจริง)", use_container_width=True, key="gen_real_gemini_img_cover_btn"):
+            conn_now = st.session_state["gemini_conn_state"]
+            sample_imgs = []
+            for _, pb in (preview_pngs or [])[:2]:
+                try:
+                    sample_imgs.append(Image.open(io.BytesIO(pb)).convert("RGB"))
+                except Exception:
+                    pass
+            lg_pil = None
+            if active_logo_bytes:
+                try:
+                    lg_pil = Image.open(io.BytesIO(active_logo_bytes)).convert("RGBA")
+                except Exception:
+                    pass
+            with st.spinner("กำลังให้ Gemini Image วาดภาพปกของจริง..."):
+                cov_img, cov_msg = generate_real_cover_with_gemini(
+                    api_key=conn_now.get("api_key") or active_gemini_key,
+                    title=cover_plan.headline,
+                    grade_level=grade_short,
+                    theme_style=ai_cov_prompt or "Cute Pastel Classroom",
+                    sample_pages=sample_imgs,
+                    logo_img=lg_pil,
+                    aspect_ratio="1:1",
+                )
+            if cov_img is not None:
+                buf_c = io.BytesIO()
+                cov_img.save(buf_c, format="PNG")
+                st.session_state["ai_cover_png_bytes"] = buf_c.getvalue()
                 st.session_state.pop("std_art_cache_key", None)
-                st.rerun()
+            st.session_state["ai_cover_msg"] = cov_msg
+            st.rerun()
+
 
     with c_right:
         st.markdown("### แก้ไขข้อความ และขนาดฟอนต์บนปก (อยู่หน้าเดิมทันที)")
@@ -3175,7 +3279,7 @@ elif selected_section == section_labels[2]:
     else:
         st.info("ดาวน์โหลดไฟล์ PDF เพื่อเปิดดูครบทุกหน้าครับ")
 
-else:
+elif selected_section == section_labels[3]:
     st.session_state["current_section"] = section_labels[3]
     st.caption(f"แหล่งข้อมูลปัจจุบัน: {getattr(listing_plan, 'source', 'Analyzed From Actual Pages')}")
 
@@ -3235,12 +3339,38 @@ else:
         st.success(f"อัปเดต Math Sub Areas ({', '.join(clean_subs)}), ชื่อเรื่อง และรายละเอียดลงแพ็กเกจ ZIP เรียบร้อยแล้ว")
         st.rerun()
 
-# --- ส่วนแสดงผล TPT Subject Area, Title & Description ---
-tpt_meta = st.session_state.get("tpt_listing_meta")
-if tpt_meta:
-    st.markdown("### TPT Subject Area, Title & Description")
-    st.write("**Subject Areas (เลือกสูงสุด 3):**", ", ".join(tpt_meta["subject_areas"]))
-    for row in tpt_meta["analysis"]["details"]:
-        st.caption(f"- {row['subject']}: {row['reason']}")
-    st.text_input("TPT Title", value=tpt_meta["title"], key="tpt_title_out")
-    st.text_area("TPT Description", value=tpt_meta["description"], height=320, key="tpt_desc_out")
+elif selected_section == section_labels[4]:
+    st.session_state["current_section"] = section_labels[4]
+    conn_now = st.session_state.get("gemini_conn_state", {})
+    render_clone_worksheet_ui(api_key=conn_now.get("api_key") or active_gemini_key)
+
+else:
+    st.session_state["current_section"] = section_labels[5]
+    conn_now = st.session_state.get("gemini_conn_state", {})
+    qa_items = []
+    for pg in pages_data:
+        raw_it = getattr(pg, "items", []) or []
+        qa_items.append([
+            {
+                "prompt": f"{it.get('left_n', '')} {it.get('op_sym', '+')} {it.get('right_n', '')} ="
+                if "left_n" in it and "right_n" in it
+                else str(it.get("prompt", it.get("clue", ""))),
+                "answer": str(it.get("answer", "")),
+            }
+            for it in raw_it
+            if isinstance(it, dict)
+        ])
+    qa_imgs = []
+    for _, pb in (preview_pngs or [])[:3]:
+        try:
+            qa_imgs.append(Image.open(io.BytesIO(pb)).convert("RGB"))
+        except Exception:
+            pass
+    render_qa_audit_ui(
+        api_key=conn_now.get("api_key") or active_gemini_key,
+        pages_items=qa_items or None,
+        sample_images=qa_imgs or None,
+        title=getattr(listing_plan, "title", ""),
+        description=getattr(listing_plan, "description", ""),
+        grade_level=grade_short,
+    )
