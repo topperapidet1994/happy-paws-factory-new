@@ -23,6 +23,9 @@ from worksheet_cloner import (
     erase_slots_and_images,
     render_page_no_ai,
     pages_to_us_letter_pdf,
+    analyze_worksheet_pattern,
+    generate_fresh_items_from_pattern,
+    render_fresh_worksheet_page,
 )
 from qa_auditor import (
     audit_problems_rule_based,
@@ -506,12 +509,13 @@ def _parse_blank_indices(raw_str: str, max_cols: int) -> List[int]:
 
 
 def render_clone_worksheet_ui(api_key: str) -> None:
-    st.subheader("Clone Worksheet (กำหนดกรอบสล็อต & ก็อปปี้รูปแบบ)")
-    st.caption("อัปโหลดใบงาน -> สแกนหาตำแหน่งและขนาดตัวเลขจริงก่อน -> ลบเฉพาะจุดที่เปลี่ยน -> เจนใหม่ตรงตำแหน่งเดิม")
+    st.subheader("Worksheet Pattern & New Sheet Generator")
+    st.caption("อัปโหลดใบงาน -> วิเคราะห์รูปแบบและกติกา -> สร้างหน้าใบงานใหม่บนกระดาษ US Letter (8.5\" x 11\") พร้อมเฉลย")
 
     clone_mode = st.radio(
         "โหมดการทำงาน",
         [
+            "สร้างใบงานใหม่จากรูปแบบ (วิเคราะห์แล้วสร้างใหม่)",
             "โหมดไม่ใช้ AI (สแกนจุดจริง & สุ่มโจทย์เอง)",
             "โหมด AI (วิเคราะห์กรอบและเจนโจทย์ด้วย Gemini)",
         ],
@@ -519,6 +523,7 @@ def render_clone_worksheet_ui(api_key: str) -> None:
         horizontal=True,
         key="clone_work_mode_radio",
     )
+    is_fresh_pattern_mode = clone_mode.startswith("สร้างใบงานใหม่จากรูปแบบ")
     is_no_ai_mode = clone_mode.startswith("โหมดไม่ใช้ AI")
 
     uploaded_file = st.file_uploader(
@@ -532,6 +537,151 @@ def render_clone_worksheet_ui(api_key: str) -> None:
     src_img = Image.open(uploaded_file).convert("RGB")
     st.image(src_img, caption="ภาพใบงานต้นฉบับ", width=360)
 
+    active_model = _get_active_gemini_model()
+
+    # ---------------------------------------------------------
+    # โหมดหลักใหม่: วิเคราะห์รูปแบบแล้วสร้างใบงานใหม่ขึ้นมาเลย
+    # ---------------------------------------------------------
+    if is_fresh_pattern_mode:
+        if st.button("1. วิเคราะห์รูปแบบจากใบงานต้นฉบับ", key="btn_analyze_fresh_pattern"):
+            with st.spinner("กำลังวิเคราะห์รูปแบบ กติกา และช่วงตัวเลขของใบงาน..."):
+                pat = analyze_worksheet_pattern(
+                    src_img,
+                    api_key=api_key,
+                    model_name=active_model,
+                )
+                st.session_state["fresh_pattern"] = pat
+
+        pattern = st.session_state.get("fresh_pattern")
+        if not pattern:
+            pattern = analyze_worksheet_pattern(src_img, api_key=api_key, model_name=active_model)
+            st.session_state["fresh_pattern"] = pattern
+
+        st.markdown("#### ปรับแต่งรูปแบบที่วิเคราะห์ได้ก่อนสร้างหน้าใหม่")
+        p_c1, p_c2, p_c3 = st.columns(3)
+        with p_c1:
+            pattern["worksheet_title"] = st.text_input(
+                "ชื่อใบงาน",
+                value=str(pattern.get("worksheet_title", "Math Practice Worksheet")),
+                key="fp_title",
+            )
+            pattern["grade_level"] = st.text_input(
+                "ระดับชั้น",
+                value=str(pattern.get("grade_level", "Kindergarten - Grade 1")),
+                key="fp_grade",
+            )
+        with p_c2:
+            act_options = ["sequence", "addition", "subtraction", "count_match"]
+            cur_act = str(pattern.get("activity_type", "sequence")).lower()
+            act_idx = act_options.index(cur_act) if cur_act in act_options else 0
+            pattern["activity_type"] = st.selectbox(
+                "รูปแบบกิจกรรม",
+                act_options,
+                index=act_idx,
+                key="fp_activity",
+            )
+            pattern["items_per_page"] = int(
+                st.number_input(
+                    "จำนวนข้อต่อหน้า",
+                    min_value=3,
+                    max_value=12,
+                    value=int(pattern.get("items_per_page", 6)),
+                    key="fp_items_per_page",
+                )
+            )
+        with p_c3:
+            pattern["slots_per_item"] = int(
+                st.number_input(
+                    "จำนวนช่องต่อข้อ",
+                    min_value=2,
+                    max_value=7,
+                    value=int(pattern.get("slots_per_item", 5)),
+                    key="fp_slots_per_item",
+                )
+            )
+            blanks_default = ", ".join(str(x) for x in (pattern.get("blank_positions") or [3, 5]))
+            blanks_str = st.text_input("ตำแหน่งช่องว่าง (เริ่มที่ 1)", value=blanks_default, key="fp_blanks")
+            pattern["blank_positions"] = _parse_blank_indices(blanks_str, int(pattern["slots_per_item"]))
+
+        v_c1, v_c2, v_c3 = st.columns(3)
+        with v_c1:
+            pattern["min_value"] = int(
+                st.number_input("ค่าต่ำสุด", min_value=0, max_value=999, value=int(pattern.get("min_value", 1)), key="fp_min")
+            )
+        with v_c2:
+            pattern["max_value"] = int(
+                st.number_input("ค่าสูงสุด", min_value=1, max_value=999, value=max(2, int(pattern.get("max_value", 20))), key="fp_max")
+            )
+        with v_c3:
+            pattern["step"] = int(
+                st.number_input("ระยะห่าง (Step)", min_value=-20, max_value=20, value=int(pattern.get("step", 1)) or 1, key="fp_step")
+            )
+
+        pattern["instructions"] = st.text_input(
+            "คำชี้แจงบนใบงาน",
+            value=str(pattern.get("instructions", "Complete each item carefully.")),
+            key="fp_inst",
+        )
+        st.session_state["fresh_pattern"] = pattern
+
+        col1, col2 = st.columns(2)
+        with col1:
+            num_pages = st.number_input("จำนวนหน้าใบงานใหม่", min_value=1, max_value=30, value=5, key="clone_num_pages")
+        with col2:
+            include_ans_key = st.checkbox("สร้างหน้าเฉลย (Answer Key) ต่อท้าย", value=True, key="clone_inc_key")
+
+        if st.button("2. สร้างชุดใบงานใหม่ & Export PDF", type="primary", key="btn_clone_generate"):
+            try:
+                with st.spinner("กำลังสร้างหน้าใบงานใหม่จากรูปแบบที่วิเคราะห์..."):
+                    pages_probs = generate_fresh_items_from_pattern(
+                        pattern=pattern,
+                        num_pages=int(num_pages),
+                    )
+                    total_p = len(pages_probs)
+                    rendered_pages = [
+                        render_fresh_worksheet_page(
+                            pattern=pattern,
+                            page_items=p_probs,
+                            page_number=i + 1,
+                            total_pages=total_p,
+                            is_answer_key=False,
+                        )
+                        for i, p_probs in enumerate(pages_probs)
+                    ]
+                    if include_ans_key:
+                        for i, p_probs in enumerate(pages_probs):
+                            rendered_pages.append(
+                                render_fresh_worksheet_page(
+                                    pattern=pattern,
+                                    page_items=p_probs,
+                                    page_number=i + 1,
+                                    total_pages=total_p,
+                                    is_answer_key=True,
+                                )
+                            )
+                    pdf_bytes = export_cloned_pdf(rendered_pages, dpi=200)
+                    st.session_state["clone_rendered_pages"] = rendered_pages
+                    st.session_state["clone_pdf_bytes"] = pdf_bytes
+                    st.session_state["clone_pages_probs"] = pages_probs
+            except Exception as e:
+                st.error(f"สร้างชุดใบงานใหม่ไม่สำเร็จ: {e}")
+
+        if st.session_state.get("clone_pdf_bytes"):
+            st.download_button(
+                label="ดาวน์โหลดไฟล์ PDF (US Letter 8.5\" x 11\")",
+                data=st.session_state["clone_pdf_bytes"],
+                file_name="fresh_worksheet_pack.pdf",
+                mime="application/pdf",
+                type="primary",
+            )
+            preview_list = st.session_state.get("clone_rendered_pages", [])
+            if preview_list:
+                st.image(preview_list[0], caption="ตัวอย่างหน้าแรกที่สร้างใหม่", width=420)
+        return
+
+    # ---------------------------------------------------------
+    # โหมดเดิม (สแกนจุดจริง / โหมด AI แบบลบทับบนแม่แบบ)
+    # ---------------------------------------------------------
     replace_imgs = st.checkbox(
         "เปลี่ยนรูปภาพประกอบในกรอบ IMG# ด้วยรูปที่อัปโหลดเอง",
         value=False,
@@ -548,9 +698,6 @@ def render_clone_worksheet_ui(api_key: str) -> None:
         if img_files:
             uploaded_slot_imgs = [Image.open(f).convert("RGBA") for f in img_files]
 
-    active_model = _get_active_gemini_model()
-
-    # สแกนหาชิ้นส่วนและจุดจริงจากภาพก่อนเสมอเมื่ออัปโหลดไฟล์ใหม่หรือเปลี่ยนโหมดสแกน
     scan_tag = f"{uploaded_file.name}:{src_img.size}:{bool(replace_imgs and uploaded_slot_imgs)}"
     if is_no_ai_mode and st.session_state.get("clone_auto_scanned_for") != scan_tag:
         scanned_layout = scan_detected_elements_layout(src_img)
@@ -563,7 +710,6 @@ def render_clone_worksheet_ui(api_key: str) -> None:
             )
             st.session_state["clone_auto_scanned_for"] = scan_tag
 
-    # ตัวแปรตั้งค่าสำหรับปรับแต่งเพิ่มเติมในโหมดไม่ใช้ AI
     scan_strategy = "auto_scan_elements"
     grid_rows = 4
     grid_cols = 5
