@@ -36,6 +36,61 @@ def _get_active_gemini_model() -> Optional[str]:
     return None
 
 
+def _norm_box_to_px(
+    box_2d: Any,
+    img_w: int,
+    img_h: int,
+) -> Optional[Tuple[int, int, int, int]]:
+    if not isinstance(box_2d, (list, tuple)) or len(box_2d) != 4:
+        return None
+    try:
+        ymin, xmin, ymax, xmax = [float(v) for v in box_2d]
+    except (TypeError, ValueError):
+        return None
+    x1 = max(0, min(img_w, int((xmin / 1000.0) * img_w)))
+    y1 = max(0, min(img_h, int((ymin / 1000.0) * img_h)))
+    x2 = max(0, min(img_w, int((xmax / 1000.0) * img_w)))
+    y2 = max(0, min(img_h, int((ymax / 1000.0) * img_h)))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
+
+
+def _draw_layout_debug_boxes(
+    base_img: Image.Image,
+    layout_data: Dict[str, Any],
+) -> Image.Image:
+    """วาดกรอบพิกัด slots และ problem_box ทับบนภาพเพื่อตรวจความแม่นยำก่อนเจนจริง"""
+    canvas = base_img.copy().convert("RGB")
+    draw = ImageDraw.Draw(canvas)
+    img_w, img_h = canvas.size
+
+    for item in layout_data.get("items", []):
+        item_id = item.get("id", "?")
+        slots = item.get("slots") or []
+
+        if isinstance(slots, list) and len(slots) > 0:
+            for idx, sl in enumerate(slots, start=1):
+                px = _norm_box_to_px(sl.get("box"), img_w, img_h)
+                if not px:
+                    continue
+                x1, y1, x2, y2 = px
+                is_blank = bool(sl.get("is_blank", False))
+                color = (230, 110, 0) if is_blank else (0, 102, 220)
+                draw.rectangle([x1, y1, x2, y2], outline=color, width=2)
+                slot_no = sl.get("slot_index", idx)
+                tag = f"{item_id}:{slot_no}{'B' if is_blank else ''}"
+                draw.text((x1 + 2, max(0, y1 - 12)), tag, fill=color)
+        else:
+            px = _norm_box_to_px(item.get("problem_box"), img_w, img_h)
+            if px:
+                x1, y1, x2, y2 = px
+                draw.rectangle([x1, y1, x2, y2], outline=(16, 150, 72), width=2)
+                draw.text((x1 + 2, max(0, y1 - 12)), f"#{item_id}", fill=(16, 150, 72))
+
+    return canvas
+
+
 def save_logo_persistently(
     logo_bytes: bytes,
     gh_manager: Any = None,
@@ -467,6 +522,21 @@ def render_clone_worksheet_ui(api_key: str) -> None:
             f"ตรวจพบโจทย์ {len(layout.get('items', []))} ข้อ | ประเภท: {layout.get('worksheet_type', '-')}"
         )
         st.image(clean_tpl, caption="แม่แบบที่ลบโจทย์เก่าออกแล้ว", width=360)
+
+        show_boxes_key = "clone_show_debug_boxes"
+        if show_boxes_key not in st.session_state:
+            st.session_state[show_boxes_key] = False
+
+        if st.button("🔍 แสดง/ซ่อนกรอบพิกัด slots บนภาพ", key="btn_toggle_slot_boxes"):
+            st.session_state[show_boxes_key] = not st.session_state[show_boxes_key]
+
+        if st.session_state[show_boxes_key]:
+            debug_img = _draw_layout_debug_boxes(src_img, layout)
+            st.image(
+                debug_img,
+                caption="กรอบพิกัดที่ตรวจพบ (ฟ้า = ช่องตัวเลข, ส้ม = ช่องว่าง, เขียว = กล่องโจทย์)",
+                width=420,
+            )
 
         col1, col2 = st.columns(2)
         with col1:
