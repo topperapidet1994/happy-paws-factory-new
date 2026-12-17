@@ -15,6 +15,12 @@ from worksheet_cloner import (
     generate_cloned_problems,
     render_cloned_page,
     export_cloned_pdf,
+    build_grid_slot_layout,
+    generate_problems_no_ai,
+    draw_debug_slots,
+    erase_slots_and_images,
+    render_page_no_ai,
+    pages_to_us_letter_pdf,
 )
 from qa_auditor import (
     audit_problems_rule_based,
@@ -486,9 +492,32 @@ def render_logo_and_cover_studio_ui(
         )
 
 
+def _parse_blank_indices(raw_str: str, max_cols: int) -> List[int]:
+    out: List[int] = []
+    for part in str(raw_str or "").replace(";", ",").split(","):
+        p = part.strip()
+        if p.isdigit():
+            val = int(p)
+            if 1 <= val <= max_cols and val not in out:
+                out.append(val)
+    return out or ([2, 4] if max_cols >= 4 else ([1] if max_cols >= 1 else []))
+
+
 def render_clone_worksheet_ui(api_key: str) -> None:
     st.subheader("Clone Worksheet (กำหนดกรอบสล็อต & ก็อปปี้รูปแบบ)")
-    st.caption("อัปโหลดใบงาน -> วิเคราะห์กรอบสล็อต (ตัวเลข/ช่องว่าง/รูป) -> ลบเฉพาะจุดที่เปลี่ยน -> เจนใหม่ตรงตำแหน่งเดิม")
+    st.caption("อัปโหลดใบงาน -> กำหนดหรือวิเคราะห์กรอบสล็อต (ตัวเลข/ช่องว่าง/รูป) -> ลบเฉพาะจุดที่เปลี่ยน -> เจนใหม่ตรงตำแหน่งเดิม")
+
+    clone_mode = st.radio(
+        "โหมดการทำงาน",
+        [
+            "โหมดไม่ใช้ AI (กำหนดกรอบแถว/ช่อง & สุ่มโจทย์เอง)",
+            "โหมด AI (วิเคราะห์กรอบและเจนโจทย์ด้วย Gemini)",
+        ],
+        index=0,
+        horizontal=True,
+        key="clone_work_mode_radio",
+    )
+    is_no_ai_mode = clone_mode.startswith("โหมดไม่ใช้ AI")
 
     uploaded_file = st.file_uploader(
         "อัปโหลดภาพใบงานต้นฉบับ (PNG / JPG)",
@@ -519,26 +548,98 @@ def render_clone_worksheet_ui(api_key: str) -> None:
 
     active_model = _get_active_gemini_model()
 
-    if st.button("1. วิเคราะห์กรอบสล็อตและสร้างแม่แบบ", key="btn_clone_analyze"):
-        if not api_key:
-            st.error("กรุณากรอก Gemini API Key ก่อน")
-        else:
-            try:
-                with st.spinner("กำลังให้ Gemini Vision วิเคราะห์กรอบสล็อต..."):
-                    layout = analyze_worksheet_layout(
-                        src_img,
-                        api_key=api_key,
-                        model_name=active_model,
-                    )
-                    clean_tpl = create_clean_template(
-                        src_img,
-                        layout,
-                        erase_image_slots=bool(replace_imgs and uploaded_slot_imgs),
-                    )
-                    st.session_state["clone_layout"] = layout
-                    st.session_state["clone_clean_tpl"] = clean_tpl
-            except Exception as e:
-                st.error(f"วิเคราะห์ใบงานไม่สำเร็จ: {e}")
+    # ตัวแปรตั้งค่าสำหรับโหมดไม่ใช้ AI
+    grid_rows = 4
+    grid_cols = 5
+    blank_raw = "2, 4"
+    grid_ymin = 240.0
+    grid_xmin = 120.0
+    grid_ymax = 880.0
+    grid_xmax = 880.0
+    no_ai_prob_mode = "sequence"
+    no_ai_min_val = 1
+    no_ai_max_val = 30
+    no_ai_step = 1
+    no_ai_offset_x = 0
+    no_ai_offset_y = 0
+
+    if is_no_ai_mode:
+        st.markdown("#### ตั้งค่ากรอบสล็อตและกติกาการสุ่มโจทย์ (ไม่ใช้ AI)")
+        g1, g2, g3 = st.columns(3)
+        with g1:
+            grid_rows = int(st.number_input("จำนวนแถว (Rows)", min_value=1, max_value=15, value=4, key="noai_rows"))
+        with g2:
+            grid_cols = int(st.number_input("จำนวนช่องต่อแถว (Cols)", min_value=1, max_value=10, value=5, key="noai_cols"))
+        with g3:
+            blank_raw = st.text_input("ตำแหน่งช่องว่าง (เริ่มที่ 1)", value="2, 4", key="noai_blanks")
+
+        p1, p2, p3, p4 = st.columns(4)
+        with p1:
+            grid_ymin = float(st.number_input("ขอบบนตาราง (0-1000)", min_value=0.0, max_value=950.0, value=240.0, step=10.0, key="noai_ymin"))
+        with p2:
+            grid_xmin = float(st.number_input("ขอบซ้ายตาราง (0-1000)", min_value=0.0, max_value=950.0, value=120.0, step=10.0, key="noai_xmin"))
+        with p3:
+            grid_ymax = float(st.number_input("ขอบล่างตาราง (0-1000)", min_value=50.0, max_value=1000.0, value=880.0, step=10.0, key="noai_ymax"))
+        with p4:
+            grid_xmax = float(st.number_input("ขอบขวาตาราง (0-1000)", min_value=50.0, max_value=1000.0, value=880.0, step=10.0, key="noai_xmax"))
+
+        m1, m2, m3, m4 = st.columns(4)
+        with m1:
+            no_ai_prob_mode = st.selectbox("รูปแบบโจทย์", ["sequence", "addition", "subtraction"], index=0, key="noai_mode")
+        with m2:
+            no_ai_min_val = int(st.number_input("ค่าต่ำสุด", min_value=0, max_value=999, value=1, key="noai_min"))
+        with m3:
+            no_ai_max_val = int(st.number_input("ค่าสูงสุด", min_value=1, max_value=999, value=30, key="noai_max"))
+        with m4:
+            no_ai_step = int(st.number_input("ระยะห่างลำดับ (Step)", min_value=-20, max_value=20, value=1, key="noai_step"))
+
+        o1, o2 = st.columns(2)
+        with o1:
+            no_ai_offset_x = int(st.slider("ขยับตำแหน่งตัวเลขแกน X (px)", min_value=-80, max_value=80, value=0, step=2, key="noai_off_x"))
+        with o2:
+            no_ai_offset_y = int(st.slider("ขยับตำแหน่งตัวเลขแกน Y (px)", min_value=-80, max_value=80, value=0, step=2, key="noai_off_y"))
+
+    analyze_btn_label = (
+        "1. สร้างกรอบสล็อตจากตารางและลบจุดเก่า (ไม่ใช้ AI)"
+        if is_no_ai_mode
+        else "1. วิเคราะห์กรอบสล็อตและสร้างแม่แบบ"
+    )
+    if st.button(analyze_btn_label, key="btn_clone_analyze"):
+        try:
+            if is_no_ai_mode:
+                layout = build_grid_slot_layout(
+                    rows=grid_rows,
+                    cols_per_row=grid_cols,
+                    grid_box_norm=(grid_ymin, grid_xmin, max(grid_ymin + 20.0, grid_ymax), max(grid_xmin + 20.0, grid_xmax)),
+                    blank_indices=_parse_blank_indices(blank_raw, grid_cols),
+                    has_image_slot_per_row=bool(replace_imgs),
+                )
+                clean_tpl = erase_slots_and_images(
+                    src_img,
+                    layout,
+                    erase_images=bool(replace_imgs and uploaded_slot_imgs),
+                )
+                st.session_state["clone_layout"] = layout
+                st.session_state["clone_clean_tpl"] = clean_tpl
+            else:
+                if not api_key:
+                    st.error("กรุณากรอก Gemini API Key ก่อน")
+                else:
+                    with st.spinner("กำลังให้ Gemini Vision วิเคราะห์กรอบสล็อต..."):
+                        layout = analyze_worksheet_layout(
+                            src_img,
+                            api_key=api_key,
+                            model_name=active_model,
+                        )
+                        clean_tpl = create_clean_template(
+                            src_img,
+                            layout,
+                            erase_image_slots=bool(replace_imgs and uploaded_slot_imgs),
+                        )
+                        st.session_state["clone_layout"] = layout
+                        st.session_state["clone_clean_tpl"] = clean_tpl
+        except Exception as e:
+            st.error(f"วิเคราะห์ใบงานไม่สำเร็จ: {e}")
 
     layout = st.session_state.get("clone_layout")
     clean_tpl = st.session_state.get("clone_clean_tpl")
@@ -557,7 +658,7 @@ def render_clone_worksheet_ui(api_key: str) -> None:
             st.session_state[show_boxes_key] = not st.session_state[show_boxes_key]
 
         if st.session_state[show_boxes_key]:
-            debug_img = _draw_layout_debug_boxes(src_img, layout)
+            debug_img = draw_debug_slots(src_img, layout) if is_no_ai_mode else _draw_layout_debug_boxes(src_img, layout)
             st.image(
                 debug_img,
                 caption="กรอบสล็อต (ฟ้า = ตัวเลขเดิม, ส้ม = ช่องว่าง, ม่วง = สล็อตภาพประกอบ, เขียว = กล่องโจทย์)",
@@ -578,41 +679,80 @@ def render_clone_worksheet_ui(api_key: str) -> None:
         if st.button("2. สร้างชุดใบงานใหม่ & Export PDF", type="primary", key="btn_clone_generate"):
             try:
                 with st.spinner("กำลังเจนโจทย์ใหม่และวาดลงกรอบสล็อต..."):
-                    pages_probs = generate_cloned_problems(
-                        layout_data=layout,
-                        num_pages=int(num_pages),
-                        api_key=api_key,
-                        custom_instruction=extra_inst,
-                        model_name=active_model,
-                    )
-                    rendered_pages: List[Image.Image] = []
                     active_slot_imgs = uploaded_slot_imgs if (replace_imgs and uploaded_slot_imgs) else None
 
-                    for idx, p_probs in enumerate(pages_probs, start=1):
-                        rendered_pages.append(
-                            render_cloned_page(
+                    if is_no_ai_mode:
+                        pages_probs = generate_problems_no_ai(
+                            layout_data=layout,
+                            num_pages=int(num_pages),
+                            mode=no_ai_prob_mode,
+                            min_val=no_ai_min_val,
+                            max_val=max(no_ai_min_val, no_ai_max_val),
+                            step=no_ai_step,
+                        )
+                        rendered_pages = [
+                            render_page_no_ai(
                                 clean_template=clean_tpl,
                                 layout_data=layout,
-                                page_problems=p_probs,
+                                page_probs=p_probs,
                                 is_answer_key=False,
-                                page_label=f"Page {idx}",
                                 slot_images=active_slot_imgs,
+                                offset_x=no_ai_offset_x,
+                                offset_y=no_ai_offset_y,
                             )
+                            for p_probs in pages_probs
+                        ]
+                        if include_ans_key:
+                            for p_probs in pages_probs:
+                                rendered_pages.append(
+                                    render_page_no_ai(
+                                        clean_template=clean_tpl,
+                                        layout_data=layout,
+                                        page_probs=p_probs,
+                                        is_answer_key=True,
+                                        slot_images=active_slot_imgs,
+                                        offset_x=no_ai_offset_x,
+                                        offset_y=no_ai_offset_y,
+                                    )
+                                )
+                        pdf_bytes = pages_to_us_letter_pdf(rendered_pages, dpi=200)
+                    else:
+                        if not api_key:
+                            st.error("กรุณากรอก Gemini API Key ก่อนใช้งานโหมด AI")
+                            return
+                        pages_probs = generate_cloned_problems(
+                            layout_data=layout,
+                            num_pages=int(num_pages),
+                            api_key=api_key,
+                            custom_instruction=extra_inst,
+                            model_name=active_model,
                         )
-                    if include_ans_key:
+                        rendered_pages = []
                         for idx, p_probs in enumerate(pages_probs, start=1):
                             rendered_pages.append(
                                 render_cloned_page(
                                     clean_template=clean_tpl,
                                     layout_data=layout,
                                     page_problems=p_probs,
-                                    is_answer_key=True,
-                                    page_label=f"Answer Key - Page {idx}",
+                                    is_answer_key=False,
+                                    page_label=f"Page {idx}",
                                     slot_images=active_slot_imgs,
                                 )
                             )
+                        if include_ans_key:
+                            for idx, p_probs in enumerate(pages_probs, start=1):
+                                rendered_pages.append(
+                                    render_cloned_page(
+                                        clean_template=clean_tpl,
+                                        layout_data=layout,
+                                        page_problems=p_probs,
+                                        is_answer_key=True,
+                                        page_label=f"Answer Key - Page {idx}",
+                                        slot_images=active_slot_imgs,
+                                    )
+                                )
+                        pdf_bytes = export_cloned_pdf(rendered_pages, dpi=200)
 
-                    pdf_bytes = export_cloned_pdf(rendered_pages, dpi=200)
                     st.session_state["clone_rendered_pages"] = rendered_pages
                     st.session_state["clone_pdf_bytes"] = pdf_bytes
                     st.session_state["clone_pages_probs"] = pages_probs
