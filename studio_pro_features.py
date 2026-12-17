@@ -2,7 +2,7 @@ import io
 import json
 import os
 import re
-from typing import List, Dict, Any, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import streamlit as st
 from PIL import Image, ImageDraw
@@ -25,6 +25,14 @@ from qa_auditor import (
 
 LOGO_REPO_PATH = "assets/store_logo.png"
 LOCAL_LOGO_CACHE = ".cache_store_logo.png"
+
+
+def _get_active_gemini_model() -> Optional[str]:
+    conn_state = st.session_state.get("gemini_conn_state") or {}
+    mdl = conn_state.get("model")
+    if isinstance(mdl, str) and mdl.strip():
+        return mdl.strip()
+    return None
 
 
 def save_logo_persistently(
@@ -266,14 +274,18 @@ def render_single_page_tpt_listing_ui(
         if not api_key:
             st.error("กรุณากรอก Gemini API Key")
         else:
-            with st.spinner("กำลังวิเคราะห์ใบงานและเรียบเรียง Listing..."):
-                st.session_state["tpt_single_data"] = build_complete_tpt_listing(
-                    api_key=api_key,
-                    topic=custom_topic,
-                    grade_level=custom_grade,
-                    num_pages=num_pages,
-                    sample_summary=sample_summary,
-                )
+            try:
+                with st.spinner("กำลังวิเคราะห์ใบงานและเรียบเรียง Listing..."):
+                    st.session_state["tpt_single_data"] = build_complete_tpt_listing(
+                        api_key=api_key,
+                        topic=custom_topic,
+                        grade_level=custom_grade,
+                        num_pages=num_pages,
+                        sample_summary=sample_summary,
+                        model_name=_get_active_gemini_model() or "gemini-2.5-flash",
+                    )
+            except Exception as e:
+                st.error(f"สร้างข้อมูล Listing ไม่สำเร็จ: {e}")
 
     data = st.session_state.get("tpt_single_data")
     if not data:
@@ -427,15 +439,24 @@ def render_clone_worksheet_ui(api_key: str) -> None:
     src_img = Image.open(uploaded_file).convert("RGB")
     st.image(src_img, caption="ภาพใบงานต้นฉบับ", width=360)
 
+    active_model = _get_active_gemini_model()
+
     if st.button("1. วิเคราะห์ตำแหน่งโจทย์และลบโจทย์เก่า", key="btn_clone_analyze"):
         if not api_key:
             st.error("กรุณากรอก Gemini API Key ก่อน")
         else:
-            with st.spinner("กำลังให้ Gemini Vision วิเคราะห์พิกัดโจทย์..."):
-                layout = analyze_worksheet_layout(src_img, api_key=api_key)
-                clean_tpl = create_clean_template(src_img, layout)
-                st.session_state["clone_layout"] = layout
-                st.session_state["clone_clean_tpl"] = clean_tpl
+            try:
+                with st.spinner("กำลังให้ Gemini Vision วิเคราะห์พิกัดโจทย์..."):
+                    layout = analyze_worksheet_layout(
+                        src_img,
+                        api_key=api_key,
+                        model_name=active_model,
+                    )
+                    clean_tpl = create_clean_template(src_img, layout)
+                    st.session_state["clone_layout"] = layout
+                    st.session_state["clone_clean_tpl"] = clean_tpl
+            except Exception as e:
+                st.error(f"วิเคราะห์ใบงานไม่สำเร็จ: {e}")
 
     layout = st.session_state.get("clone_layout")
     clean_tpl = st.session_state.get("clone_clean_tpl")
@@ -458,40 +479,44 @@ def render_clone_worksheet_ui(api_key: str) -> None:
         )
 
         if st.button("2. สร้างชุดใบงานใหม่ & Export PDF", type="primary", key="btn_clone_generate"):
-            with st.spinner("กำลังเจนโจทย์ใหม่และวาดทับลงแม่แบบ..."):
-                pages_probs = generate_cloned_problems(
-                    layout_data=layout,
-                    num_pages=int(num_pages),
-                    api_key=api_key,
-                    custom_instruction=extra_inst,
-                )
-                rendered_pages: List[Image.Image] = []
-                for idx, p_probs in enumerate(pages_probs, start=1):
-                    rendered_pages.append(
-                        render_cloned_page(
-                            clean_template=clean_tpl,
-                            layout_data=layout,
-                            page_problems=p_probs,
-                            is_answer_key=False,
-                            page_label=f"Page {idx}",
-                        )
+            try:
+                with st.spinner("กำลังเจนโจทย์ใหม่และวาดทับลงแม่แบบ..."):
+                    pages_probs = generate_cloned_problems(
+                        layout_data=layout,
+                        num_pages=int(num_pages),
+                        api_key=api_key,
+                        custom_instruction=extra_inst,
+                        model_name=active_model,
                     )
-                if include_ans_key:
+                    rendered_pages: List[Image.Image] = []
                     for idx, p_probs in enumerate(pages_probs, start=1):
                         rendered_pages.append(
                             render_cloned_page(
                                 clean_template=clean_tpl,
                                 layout_data=layout,
                                 page_problems=p_probs,
-                                is_answer_key=True,
-                                page_label=f"Answer Key - Page {idx}",
+                                is_answer_key=False,
+                                page_label=f"Page {idx}",
                             )
                         )
+                    if include_ans_key:
+                        for idx, p_probs in enumerate(pages_probs, start=1):
+                            rendered_pages.append(
+                                render_cloned_page(
+                                    clean_template=clean_tpl,
+                                    layout_data=layout,
+                                    page_problems=p_probs,
+                                    is_answer_key=True,
+                                    page_label=f"Answer Key - Page {idx}",
+                                )
+                            )
 
-                pdf_bytes = export_cloned_pdf(rendered_pages, dpi=200)
-                st.session_state["clone_rendered_pages"] = rendered_pages
-                st.session_state["clone_pdf_bytes"] = pdf_bytes
-                st.session_state["clone_pages_probs"] = pages_probs
+                    pdf_bytes = export_cloned_pdf(rendered_pages, dpi=200)
+                    st.session_state["clone_rendered_pages"] = rendered_pages
+                    st.session_state["clone_pdf_bytes"] = pdf_bytes
+                    st.session_state["clone_pages_probs"] = pages_probs
+            except Exception as e:
+                st.error(f"สร้างชุดใบงานใหม่ไม่สำเร็จ: {e}")
 
     if st.session_state.get("clone_pdf_bytes"):
         st.download_button(
@@ -532,16 +557,19 @@ def render_qa_audit_ui(
 
         ai_res = None
         if api_key:
-            with st.spinner("กำลังตรวจสมการ ตัวเลขซ้ำ คุณภาพภาพ และประเมินความน่าขายด้วย AI..."):
-                ai_res = audit_with_gemini(
-                    api_key=api_key,
-                    title=title,
-                    description=description,
-                    grade_level=grade_level,
-                    num_pages=len(imgs_to_check) or len(items_to_check),
-                    sample_images=imgs_to_check[:3],
-                    rule_summary={**rule_res, "image_issues": img_issues},
-                )
+            try:
+                with st.spinner("กำลังตรวจสมการ ตัวเลขซ้ำ คุณภาพภาพ และประเมินความน่าขายด้วย AI..."):
+                    ai_res = audit_with_gemini(
+                        api_key=api_key,
+                        title=title,
+                        description=description,
+                        grade_level=grade_level,
+                        num_pages=len(imgs_to_check) or len(items_to_check),
+                        sample_images=imgs_to_check[:3],
+                        rule_summary={**rule_res, "image_issues": img_issues},
+                    )
+            except Exception as e:
+                st.warning(f"ตรวจด้วย AI ไม่สำเร็จ (แสดงผลตรวจกฎอัตโนมัติแทน): {e}")
 
         st.session_state["qa_rule_res"] = rule_res
         st.session_state["qa_img_issues"] = img_issues
