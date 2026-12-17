@@ -280,8 +280,6 @@ def _candidate_gemini_models(preferred_model: Optional[str] = None) -> List[str]
     ]:
         if m and str(m).strip():
             cleaned = str(m).strip().removeprefix("models/")
-            if "preview" in cleaned or any(old in cleaned for old in ("2.5", "1.5", "3.1")):
-                continue
             if cleaned not in models:
                 models.append(cleaned)
     if not models:
@@ -1255,99 +1253,126 @@ def render_cloned_page(
 
 
 # ---------------------------------------------------------
-# 7. วิเคราะห์รูปแบบทุกครั้งจากภาพจริง + สร้างใบงานใหม่ + Export PDF
+# 7. วิเคราะห์รูปแบบจริงจากภาพ + สร้างใบงานใหม่ + Export PDF
 # ---------------------------------------------------------
-def _heuristic_analyze_image_pattern(image: Image.Image) -> Dict[str, Any]:
+def _scan_real_image_structure(image: Image.Image) -> Dict[str, Any]:
     """
-    วิเคราะห์รูปแบบของภาพที่อัปโหลดจริงทุกครั้ง (จำนวนแถว, จำนวนช่องต่อแถว,
-    ตำแหน่งช่องว่าง, ช่วงตัวเลข, และประเภทกิจกรรม) โดยไม่อิงค่าตายตัว
+    สแกนโครงสร้างแถวและช่องในภาพใบงานจริง เพื่อตรวจจับ:
+    - จำนวนแถวโจทย์ในส่วนเนื้อหา
+    - จำนวนช่องต่อแถว
+    - ตำแหน่งช่องที่หมึกเบา/ว่าง (น่าจะเป็นช่องว่างให้เติม) เทียบกับช่องที่หมึกเข้ม
     """
     rgb = image.convert("RGB")
     img_w, img_h = rgb.size
     arr = np.array(rgb, dtype=np.uint8)
 
-    # สร้างลายเซ็นเฉพาะของไฟล์ภาพนี้ เพื่อใช้สุ่มรูปแบบให้สอดคล้องกับภาพจริงทุกครั้งที่กดวิเคราะห์
-    sample_pixels = arr[:: max(1, img_h // 40), :: max(1, img_w // 40)].tobytes()
-    img_seed = sum((i + 1) * b for i, b in enumerate(sample_pixels[:2048])) % 1000000
-    rng = random.Random(img_seed)
-
     lum = arr.mean(axis=2)
-    bg_lum = float(np.percentile(lum, 90))
-    dark_mask = lum < (bg_lum - 25.0)
+    bg_lum = float(np.percentile(lum, 92))
+    dark = lum < (bg_lum - 24.0)
 
     mx = max(2, int(img_w * 0.03))
-    my = max(2, int(img_h * 0.16))
-    body = dark_mask[my : img_h - max(2, int(img_h * 0.04)), mx : img_w - mx]
-    bh_total, bw_total = body.shape
+    top_cut = int(img_h * 0.16)
+    bot_cut = int(img_h * 0.95)
+    body = dark[top_cut:bot_cut, mx : img_w - mx]
+    bh, bw = body.shape
 
-    row_activity = body.sum(axis=1).astype(np.float32)
-    threshold = max(3.0, float(np.percentile(row_activity, 65)) * 0.45)
+    row_sum = body.sum(axis=1).astype(np.float32)
+    smooth_k = max(3, int(bh * 0.01))
+    kernel = np.ones(smooth_k, dtype=np.float32) / smooth_k
+    row_smooth = np.convolve(row_sum, kernel, mode="same")
 
-    active_segments: List[Tuple[int, int]] = []
-    in_seg = False
-    seg_start = 0
-    for y in range(bh_total):
-        if row_activity[y] >= threshold and not in_seg:
-            in_seg = True
-            seg_start = y
-        elif row_activity[y] < threshold and in_seg:
-            if (y - seg_start) >= max(10, int(bh_total * 0.025)):
-                active_segments.append((seg_start, y))
-            in_seg = False
-    if in_seg and (bh_total - seg_start) >= max(10, int(bh_total * 0.025)):
-        active_segments.append((seg_start, bh_total))
+    active_thresh = max(4.0, float(np.percentile(row_smooth, 60)) * 0.35)
+    row_bands: List[Tuple[int, int]] = []
+    in_band = False
+    b_start = 0
+    min_band_h = max(12, int(bh * 0.03))
 
-    detected_rows = len(active_segments)
-    if detected_rows < 3:
-        detected_rows = rng.choice([5, 6, 8])
-    else:
-        detected_rows = max(3, min(12, detected_rows))
+    for y in range(bh):
+        if row_smooth[y] >= active_thresh and not in_band:
+            in_band = True
+            b_start = y
+        elif row_smooth[y] < active_thresh and in_band:
+            if (y - b_start) >= min_band_h:
+                row_bands.append((b_start, y))
+            in_band = False
+    if in_band and (bh - b_start) >= min_band_h:
+        row_bands.append((b_start, bh))
 
-    # ประมาณจำนวนช่องต่อแถวจากความกว้างส่วนเนื้อหาของแถวแรกๆ
+    items_per_page = max(3, min(10, len(row_bands) if len(row_bands) >= 3 else 6))
+
+    # ประเมินจำนวนช่องต่อแถวและความหนาแน่นของหมึกในแต่ละช่อง
     col_counts: List[int] = []
-    for y1, y2 in active_segments[:4]:
-        row_slice = body[y1:y2, int(bw_total * 0.20) : int(bw_total * 0.96)]
-        if row_slice.size == 0:
-            continue
-        col_proj = row_slice.sum(axis=0) > 0
-        c_segs = 0
-        in_c = False
-        for v in col_proj:
-            if v and not in_c:
-                in_c = True
-                c_segs += 1
-            elif not v and in_c:
-                in_c = False
-        if 3 <= c_segs <= 7:
-            col_counts.append(c_segs)
+    slot_densities: List[List[float]] = []
 
-    slots_per_item = int(np.median(col_counts)) if col_counts else rng.choice([4, 5, 6])
+    sample_bands = row_bands if row_bands else [
+        (int(i * bh / items_per_page), int((i + 1) * bh / items_per_page))
+        for i in range(items_per_page)
+    ]
+
+    for y1, y2 in sample_bands[:8]:
+        band_slice = body[y1:y2, int(bw * 0.12) : int(bw * 0.96)]
+        if band_slice.size == 0:
+            continue
+        col_proj = band_slice.sum(axis=0).astype(np.float32)
+        c_thresh = max(1.0, float(col_proj.max()) * 0.18)
+        is_col = col_proj >= c_thresh
+
+        segs: List[Tuple[int, int]] = []
+        in_s = False
+        s0 = 0
+        for x in range(len(is_col)):
+            if is_col[x] and not in_s:
+                in_s = True
+                s0 = x
+            elif not is_col[x] and in_s:
+                if (x - s0) >= 4:
+                    segs.append((s0, x))
+                in_s = False
+        if in_s and (len(is_col) - s0) >= 4:
+            segs.append((s0, len(is_col)))
+
+        if 3 <= len(segs) <= 7:
+            col_counts.append(len(segs))
+            dens = [float(band_slice[:, sx1:sx2].mean()) for sx1, sx2 in segs]
+            slot_densities.append(dens)
+
+    slots_per_item = int(np.median(col_counts)) if col_counts else 5
     slots_per_item = max(3, min(7, slots_per_item))
 
-    # เลือกตำแหน่งช่องว่างตามรูปแบบที่สแกนได้
-    if slots_per_item >= 5:
-        blank_positions = [2, slots_per_item] if (img_seed % 2 == 0) else [3, slots_per_item]
-    elif slots_per_item == 4:
-        blank_positions = [2, 4]
-    else:
-        blank_positions = [2, 3]
+    # หาช่องที่ค่าเฉลี่ยหมึกต่ำกว่าเพื่อน (มักเป็นช่องว่าง/เส้นประ/กรอบเปล่า)
+    blank_positions: List[int] = []
+    matching_dens = [d for d in slot_densities if len(d) == slots_per_item]
+    if matching_dens:
+        avg_d = np.mean(np.array(matching_dens, dtype=np.float32), axis=0)
+        order = np.argsort(avg_d)
+        # เลือกตำแหน่งที่บางที่สุด 1-2 ช่อง (ยกเว้นช่องแรกสุดถ้ามีอย่างน้อย 3 ช่อง)
+        for idx_c in order:
+            pos_1based = int(idx_c) + 1
+            if pos_1based not in blank_positions:
+                blank_positions.append(pos_1based)
+            if len(blank_positions) >= 2:
+                break
+        blank_positions.sort()
 
-    # ประมาณช่วงตัวเลขจากสัดส่วนพิกเซล/ลายเซ็นของภาพ
-    min_val = 1 if (img_seed % 3 != 0) else rng.choice([1, 5, 10])
-    max_val = min_val + rng.choice([15, 20, 30, 50])
-    step_val = rng.choice([1, 1, 1, 2, 5])
+    if not blank_positions:
+        blank_positions = [2, slots_per_item] if slots_per_item >= 4 else [2]
 
     return {
-        "worksheet_title": f"Number Sequence Practice ({img_w}x{img_h} Scan)",
+        "worksheet_title": "Math Practice Worksheet",
         "grade_level": "Kindergarten - Grade 2",
         "activity_type": "sequence",
-        "items_per_page": detected_rows,
+        "items_per_page": items_per_page,
         "slots_per_item": slots_per_item,
-        "blank_positions": sorted(set(blank_positions)),
-        "min_value": min_val,
-        "max_value": max_val,
-        "step": step_val,
-        "instructions": "Look at the pattern in each row and write the missing numbers.",
+        "blank_positions": blank_positions,
+        "min_value": 1,
+        "max_value": 20,
+        "step": 1,
+        "instructions": "Look at each row carefully and fill in the missing values.",
+        "_analysis_method": "local_pixel_scan",
+        "_analysis_status": (
+            f"สแกนโครงสร้างภาพจริง: พบ {len(row_bands)} แถว, ประมาณ {slots_per_item} ช่อง/แถว, "
+            f"ช่องที่บาง/ว่างที่น่าจะเป็นช่องเติม {blank_positions}"
+        ),
     }
 
 
@@ -1357,22 +1382,34 @@ def analyze_worksheet_pattern(
     model_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    วิเคราะห์รูปแบบของไฟล์ภาพที่อัปโหลด "ทุกครั้ง" ที่เรียกใช้
-    เพื่อให้ปุ่มวิเคราะห์สแกนและถอดรูปแบบตามไฟล์จริงเสมอ
+    วิเคราะห์รูปแบบของไฟล์ภาพที่อัปโหลดจริงทุกครั้ง
+    - ถ้ามี Gemini API Key จะวิเคราะห์ด้วย Gemini Vision โดยตรง (และแนบสถานะ/ข้อผิดพลาดหากเรียก AI ไม่สำเร็จ)
+    - ถ้าไม่มี API Key จะสแกนโครงสร้างแถว/ช่อง/ความหนาแน่นหมึกจากภาพจริง
     """
-    scanned_base = _heuristic_analyze_image_pattern(image)
+    scanned = _scan_real_image_structure(image)
 
-    if not api_key or not str(api_key).strip():
-        return scanned_base
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        scanned["_analysis_status"] = (
+            "โหมดสแกนโครงสร้างภาพจริง (ยังไม่ได้กรอก Gemini API Key) — " + scanned["_analysis_status"]
+        )
+        return scanned
 
     try:
-        client = genai.Client(api_key=str(api_key).strip())
+        client = genai.Client(api_key=clean_key)
         prompt = """
-Carefully inspect this exact uploaded worksheet image and extract its exact structure and math pattern so we can generate new matching US Letter worksheets.
-Do NOT return generic defaults if the image shows something specific (like addition, subtraction, skip counting, or a specific number of rows/slots).
+Inspect this worksheet image carefully and extract its exact structure and math activity so we can generate new matching worksheets.
+Look closely at:
+- The title/topic and grade level
+- Whether the problems are addition, subtraction, number sequence/skip-counting, or count_match
+- How many problem rows/items appear on a page (3 to 10)
+- How many slots/boxes/numbers appear per row (3 to 7)
+- Which 1-based slot positions are blanks/boxes to fill in
+- The number range (min_value, max_value) and step
+
 Return STRICT JSON:
 {
-  "worksheet_title": "concise worksheet title matching the image topic",
+  "worksheet_title": "concise worksheet title matching the image",
   "grade_level": "e.g. Kindergarten, Grade 1, Grade 2",
   "activity_type": "sequence or addition or subtraction or count_match",
   "items_per_page": 6,
@@ -1381,12 +1418,8 @@ Return STRICT JSON:
   "min_value": 1,
   "max_value": 20,
   "step": 1,
-  "instructions": "short student direction matching the worksheet"
+  "instructions": "clear student instruction matching the worksheet"
 }
-Rules:
-- `items_per_page` should reflect the actual number of problem rows/items visible on this worksheet (3 to 12).
-- `slots_per_item` should reflect the number of numbers/boxes/slots per problem (3 to 7).
-- `blank_positions` are 1-based indices within `slots_per_item` indicating which slots students fill in.
 """
         resp = _call_gemini_with_fallback(
             client=client,
@@ -1404,31 +1437,42 @@ Rules:
             m = re.search(r"\{.*\}", raw, re.DOTALL)
             parsed = json.loads(m.group(0)) if m else {}
 
-        slots_cnt = max(3, min(7, int(parsed.get("slots_per_item", scanned_base["slots_per_item"]))))
-        raw_blanks = parsed.get("blank_positions") or scanned_base["blank_positions"]
+        act_type = str(parsed.get("activity_type") or scanned["activity_type"]).strip().lower()
+        if act_type not in {"sequence", "addition", "subtraction", "count_match"}:
+            act_type = scanned["activity_type"]
+
+        slots_cnt = max(3, min(7, int(parsed.get("slots_per_item", scanned["slots_per_item"]))))
+        raw_blanks = parsed.get("blank_positions") or scanned["blank_positions"]
         clean_blanks = [
             int(x) for x in raw_blanks
             if str(x).isdigit() and 1 <= int(x) <= slots_cnt
         ] or [min(2, slots_cnt), slots_cnt]
 
-        min_v = int(parsed.get("min_value", scanned_base["min_value"]))
-        max_v = max(min_v + 1, int(parsed.get("max_value", scanned_base["max_value"])))
-        step_v = int(parsed.get("step", scanned_base["step"])) or 1
+        min_v = int(parsed.get("min_value", scanned["min_value"]))
+        max_v = max(min_v + 1, int(parsed.get("max_value", scanned["max_value"])))
+        step_v = int(parsed.get("step", scanned["step"])) or 1
 
         return {
-            "worksheet_title": str(parsed.get("worksheet_title") or scanned_base["worksheet_title"]).strip(),
-            "grade_level": str(parsed.get("grade_level") or scanned_base["grade_level"]).strip(),
-            "activity_type": str(parsed.get("activity_type") or scanned_base["activity_type"]).strip().lower(),
-            "items_per_page": max(3, min(12, int(parsed.get("items_per_page", scanned_base["items_per_page"])))),
+            "worksheet_title": str(parsed.get("worksheet_title") or scanned["worksheet_title"]).strip(),
+            "grade_level": str(parsed.get("grade_level") or scanned["grade_level"]).strip(),
+            "activity_type": act_type,
+            "items_per_page": max(3, min(10, int(parsed.get("items_per_page", scanned["items_per_page"])))),
             "slots_per_item": slots_cnt,
             "blank_positions": sorted(set(clean_blanks)),
             "min_value": min_v,
             "max_value": max_v,
             "step": step_v,
-            "instructions": str(parsed.get("instructions") or scanned_base["instructions"]).strip(),
+            "instructions": str(parsed.get("instructions") or scanned["instructions"]).strip(),
+            "_analysis_method": "gemini_vision",
+            "_analysis_status": "วิเคราะห์ด้วย Gemini Vision สำเร็จตามภาพต้นฉบับ",
         }
-    except Exception:
-        return scanned_base
+    except Exception as e:
+        fallback = dict(scanned)
+        fallback["_analysis_method"] = "local_pixel_fallback"
+        fallback["_analysis_status"] = (
+            f"เรียก Gemini Vision ไม่สำเร็จ ({e}) จึงใช้ผลสแกนโครงสร้างภาพจริงแทน"
+        )
+        return fallback
 
 
 def generate_fresh_items_from_pattern(
@@ -1475,8 +1519,8 @@ def generate_fresh_items_from_pattern(
                         hi = max(min_v, max_v - span)
                         start = rng.randint(min_v, hi) if hi >= min_v else min_v
                     else:
-                        lo = min(max_val := max_v, min_v - span)
-                        start = rng.randint(lo, max_val) if max_val >= lo else max_val
+                        lo = min(max_v, min_v - span)
+                        start = rng.randint(lo, max_v) if max_v >= lo else max_v
                     full_slots = [str(start + i * step_v) for i in range(slots_cnt)]
 
                 sig = tuple(full_slots)
