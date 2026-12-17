@@ -39,12 +39,12 @@ LOCAL_LOGO_CACHE = ".cache_store_logo.png"
 DEFAULT_TEXT_MODEL = "gemini-3.5-flash-lite"
 
 
-def _get_active_gemini_model() -> Optional[str]:
+def _get_active_gemini_model() -> str:
     conn_state = st.session_state.get("gemini_conn_state") or {}
     mdl = conn_state.get("model")
     if isinstance(mdl, str) and mdl.strip():
         return mdl.strip().removeprefix("models/")
-    return None
+    return DEFAULT_TEXT_MODEL
 
 
 def _norm_box_to_px(
@@ -357,7 +357,7 @@ def render_single_page_tpt_listing_ui(
                         grade_level=custom_grade,
                         num_pages=num_pages,
                         sample_summary=sample_summary,
-                        model_name=_get_active_gemini_model() or DEFAULT_TEXT_MODEL,
+                        model_name=_get_active_gemini_model(),
                     )
                     st.session_state["tpt_single_data"] = new_data
                     ver = int(st.session_state.get("tpt_single_ver", 0)) + 1
@@ -520,18 +520,21 @@ def _parse_blank_indices(raw_str: str, max_cols: int) -> List[int]:
     return out or ([2, 4] if max_cols >= 4 else ([1] if max_cols >= 1 else []))
 
 
-def _apply_pattern_to_widget_state(pattern: Dict[str, Any], ver: int) -> None:
-    st.session_state[f"fp_title_{ver}"] = str(pattern.get("worksheet_title", "Math Practice Worksheet"))
-    st.session_state[f"fp_grade_{ver}"] = str(pattern.get("grade_level", "Kindergarten - Grade 1"))
-    st.session_state[f"fp_activity_{ver}"] = str(pattern.get("activity_type", "sequence")).lower()
-    st.session_state[f"fp_items_per_page_{ver}"] = int(pattern.get("items_per_page", 6))
-    st.session_state[f"fp_slots_per_item_{ver}"] = int(pattern.get("slots_per_item", 5))
-    blanks_default = ", ".join(str(x) for x in (pattern.get("blank_positions") or [3, 5]))
-    st.session_state[f"fp_blanks_{ver}"] = blanks_default
-    st.session_state[f"fp_min_{ver}"] = int(pattern.get("min_value", 1))
-    st.session_state[f"fp_max_{ver}"] = max(2, int(pattern.get("max_value", 20)))
-    st.session_state[f"fp_step_{ver}"] = int(pattern.get("step", 1)) or 1
-    st.session_state[f"fp_inst_{ver}"] = str(pattern.get("instructions", "Complete each item carefully."))
+def _sync_pattern_fields_to_session(pattern: Dict[str, Any]) -> None:
+    st.session_state["fp_title_val"] = str(pattern.get("worksheet_title", "Math Practice Worksheet"))
+    st.session_state["fp_grade_val"] = str(pattern.get("grade_level", "Kindergarten - Grade 1"))
+    act_options = ["sequence", "addition", "subtraction", "count_match"]
+    cur_act = str(pattern.get("activity_type", "sequence")).lower()
+    st.session_state["fp_activity_val"] = cur_act if cur_act in act_options else "sequence"
+    st.session_state["fp_items_per_page_val"] = int(pattern.get("items_per_page", 6))
+    st.session_state["fp_slots_per_item_val"] = int(pattern.get("slots_per_item", 5))
+    blanks_list = pattern.get("blank_positions") or [3, 5]
+    st.session_state["fp_blanks_val"] = ", ".join(str(x) for x in blanks_list)
+    st.session_state["fp_min_val"] = int(pattern.get("min_value", 1))
+    st.session_state["fp_max_val"] = max(2, int(pattern.get("max_value", 20)))
+    step_val = int(pattern.get("step", 1))
+    st.session_state["fp_step_val"] = step_val if step_val != 0 else 1
+    st.session_state["fp_inst_val"] = str(pattern.get("instructions", "Complete each item carefully."))
 
 
 def render_clone_worksheet_ui(
@@ -540,7 +543,7 @@ def render_clone_worksheet_ui(
     reanalyze_counter: int = 0,
 ) -> None:
     st.subheader("Worksheet Pattern & New Sheet Generator")
-    st.caption("อัปโหลดใบงาน -> วิเคราะห์รูปแบบและกติกา -> สร้างหน้าใบงานใหม่บนกระดาษ US Letter (8.5\" x 11\") พร้อมเฉลย")
+    st.caption('อัปโหลดใบงาน -> วิเคราะห์รูปแบบและกติกา -> สร้างหน้าใบงานใหม่บนกระดาษ US Letter (8.5" x 11") พร้อมเฉลย')
 
     clone_mode = st.radio(
         "โหมดการทำงาน",
@@ -571,6 +574,7 @@ def render_clone_worksheet_ui(
         st.session_state["clone_active_fingerprint"] = file_fingerprint
         for k in (
             "fresh_pattern",
+            "fresh_analyzed_for",
             "clone_layout",
             "clone_clean_tpl",
             "clone_rendered_pages",
@@ -579,7 +583,6 @@ def render_clone_worksheet_ui(
             "clone_auto_scanned_for",
         ):
             st.session_state.pop(k, None)
-        st.session_state["fp_form_ver"] = int(st.session_state.get("fp_form_ver", 0)) + 1
 
     src_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
     st.image(src_img, caption=f"ภาพใบงานต้นฉบับ ({uploaded_file.name})", width=360)
@@ -590,6 +593,7 @@ def render_clone_worksheet_ui(
     # โหมดหลักใหม่: วิเคราะห์รูปแบบแล้วสร้างใบงานใหม่ขึ้นมาเลย
     # ---------------------------------------------------------
     if is_fresh_pattern_mode:
+        analysis_tag = f"{file_fingerprint}:{bool(api_key)}:{active_model}"
         if st.button(
             "1. วิเคราะห์รูปแบบจากใบงานต้นฉบับ",
             type="primary" if not st.session_state.get("fresh_pattern") else "secondary",
@@ -601,117 +605,59 @@ def render_clone_worksheet_ui(
                     api_key=api_key,
                     model_name=active_model,
                 )
-                ver = int(st.session_state.get("fp_form_ver", 0)) + 1
-                st.session_state["fp_form_ver"] = ver
                 st.session_state["fresh_pattern"] = pat
+                st.session_state["fresh_analyzed_for"] = analysis_tag
                 for old_k in ("clone_rendered_pages", "clone_pdf_bytes", "clone_pages_probs"):
                     st.session_state.pop(old_k, None)
-                _apply_pattern_to_widget_state(pat, ver)
+                _sync_pattern_fields_to_session(pat)
                 st.rerun()
 
         pattern = st.session_state.get("fresh_pattern")
-        if not pattern:
+        if not pattern or force_reanalyze or st.session_state.get("fresh_analyzed_for") != analysis_tag:
             with st.spinner("กำลังวิเคราะห์รูปแบบจากใบงานที่อัปโหลด..."):
                 pattern = analyze_worksheet_pattern(
                     src_img,
                     api_key=api_key,
                     model_name=active_model,
                 )
-                ver = int(st.session_state.get("fp_form_ver", 0)) + 1
-                st.session_state["fp_form_ver"] = ver
                 st.session_state["fresh_pattern"] = pattern
-                _apply_pattern_to_widget_state(pattern, ver)
+                st.session_state["fresh_analyzed_for"] = analysis_tag
+                _sync_pattern_fields_to_session(pattern)
 
         if pattern.get("_analysis_status"):
             st.info(str(pattern["_analysis_status"]))
 
-        ver = int(st.session_state.get("fp_form_ver", 0))
+        if "fp_title_val" not in st.session_state:
+            _sync_pattern_fields_to_session(pattern)
+
         st.markdown("#### ปรับแต่งรูปแบบที่วิเคราะห์ได้ก่อนสร้างหน้าใหม่")
         p_c1, p_c2, p_c3 = st.columns(3)
         with p_c1:
-            fp_title = st.text_input(
-                "ชื่อใบงาน",
-                value=str(pattern.get("worksheet_title", "Math Practice Worksheet")),
-                key=f"fp_title_{ver}",
-            )
-            fp_grade = st.text_input(
-                "ระดับชั้น",
-                value=str(pattern.get("grade_level", "Kindergarten - Grade 1")),
-                key=f"fp_grade_{ver}",
-            )
+            fp_title = st.text_input("ชื่อใบงาน", key="fp_title_val")
+            fp_grade = st.text_input("ระดับชั้น", key="fp_grade_val")
         with p_c2:
             act_options = ["sequence", "addition", "subtraction", "count_match"]
-            cur_act = str(pattern.get("activity_type", "sequence")).lower()
-            act_idx = act_options.index(cur_act) if cur_act in act_options else 0
-            fp_activity = st.selectbox(
-                "รูปแบบกิจกรรม",
-                act_options,
-                index=act_idx,
-                key=f"fp_activity_{ver}",
-            )
+            if st.session_state.get("fp_activity_val") not in act_options:
+                st.session_state["fp_activity_val"] = "sequence"
+            fp_activity = st.selectbox("รูปแบบกิจกรรม", act_options, key="fp_activity_val")
             fp_items_per_page = int(
-                st.number_input(
-                    "จำนวนข้อต่อหน้า",
-                    min_value=3,
-                    max_value=12,
-                    value=int(pattern.get("items_per_page", 6)),
-                    key=f"fp_items_per_page_{ver}",
-                )
+                st.number_input("จำนวนข้อต่อหน้า", min_value=3, max_value=12, key="fp_items_per_page_val")
             )
         with p_c3:
             fp_slots_per_item = int(
-                st.number_input(
-                    "จำนวนช่องต่อข้อ",
-                    min_value=2,
-                    max_value=7,
-                    value=int(pattern.get("slots_per_item", 5)),
-                    key=f"fp_slots_per_item_{ver}",
-                )
+                st.number_input("จำนวนช่องต่อข้อ", min_value=2, max_value=7, key="fp_slots_per_item_val")
             )
-            blanks_default = ", ".join(str(x) for x in (pattern.get("blank_positions") or [3, 5]))
-            fp_blanks_str = st.text_input(
-                "ตำแหน่งช่องว่าง (เริ่มที่ 1)",
-                value=blanks_default,
-                key=f"fp_blanks_{ver}",
-            )
+            fp_blanks_str = st.text_input("ตำแหน่งช่องว่าง (เริ่มที่ 1)", key="fp_blanks_val")
 
         v_c1, v_c2, v_c3 = st.columns(3)
         with v_c1:
-            fp_min = int(
-                st.number_input(
-                    "ค่าต่ำสุด",
-                    min_value=0,
-                    max_value=999,
-                    value=int(pattern.get("min_value", 1)),
-                    key=f"fp_min_{ver}",
-                )
-            )
+            fp_min = int(st.number_input("ค่าต่ำสุด", min_value=0, max_value=999, key="fp_min_val"))
         with v_c2:
-            fp_max = int(
-                st.number_input(
-                    "ค่าสูงสุด",
-                    min_value=1,
-                    max_value=999,
-                    value=max(2, int(pattern.get("max_value", 20))),
-                    key=f"fp_max_{ver}",
-                )
-            )
+            fp_max = int(st.number_input("ค่าสูงสุด", min_value=1, max_value=999, key="fp_max_val"))
         with v_c3:
-            fp_step = int(
-                st.number_input(
-                    "ระยะห่าง (Step)",
-                    min_value=-20,
-                    max_value=20,
-                    value=int(pattern.get("step", 1)) or 1,
-                    key=f"fp_step_{ver}",
-                )
-            )
+            fp_step = int(st.number_input("ระยะห่าง (Step)", min_value=-20, max_value=20, key="fp_step_val"))
 
-        fp_inst = st.text_input(
-            "คำชี้แจงบนใบงาน",
-            value=str(pattern.get("instructions", "Complete each item carefully.")),
-            key=f"fp_inst_{ver}",
-        )
+        fp_inst = st.text_input("คำชี้แจงบนใบงาน", key="fp_inst_val")
 
         active_pattern = {
             **pattern,
@@ -730,24 +676,12 @@ def render_clone_worksheet_ui(
 
         col1, col2 = st.columns(2)
         with col1:
-            num_pages = st.number_input(
-                "จำนวนหน้าใบงานใหม่",
-                min_value=1,
-                max_value=30,
-                value=5,
-                key=f"fresh_num_pages_{ver}",
-            )
+            num_pages = st.number_input("จำนวนหน้าใบงานใหม่", min_value=1, max_value=30, value=5, key="fresh_num_pages")
         with col2:
-            include_ans_key = st.checkbox(
-                "สร้างหน้าเฉลย (Answer Key) ต่อท้าย",
-                value=True,
-                key=f"fresh_inc_key_{ver}",
-            )
+            include_ans_key = st.checkbox("สร้างหน้าเฉลย (Answer Key) ต่อท้าย", value=True, key="fresh_inc_key")
 
-        if st.button("2. สร้างชุดใบงานใหม่ & Export PDF", type="primary", key=f"btn_fresh_generate_{ver}"):
+        if st.button("2. สร้างชุดใบงานใหม่ & Export PDF", type="primary", key="btn_fresh_generate"):
             try:
-                for old_k in ("clone_rendered_pages", "clone_pdf_bytes", "clone_pages_probs"):
-                    st.session_state.pop(old_k, None)
                 gen_seed = int(st.session_state.get("fresh_gen_seed", 0)) + 101
                 st.session_state["fresh_gen_seed"] = gen_seed
 
@@ -783,16 +717,18 @@ def render_clone_worksheet_ui(
                     st.session_state["clone_rendered_pages"] = rendered_pages
                     st.session_state["clone_pdf_bytes"] = pdf_bytes
                     st.session_state["clone_pages_probs"] = pages_probs
+                st.rerun()
             except Exception as e:
                 st.error(f"สร้างชุดใบงานใหม่ไม่สำเร็จ: {e}")
 
         if st.session_state.get("clone_pdf_bytes"):
             st.download_button(
-                label="ดาวน์โหลดไฟล์ PDF (US Letter 8.5\" x 11\")",
+                label='ดาวน์โหลดไฟล์ PDF (US Letter 8.5" x 11")',
                 data=st.session_state["clone_pdf_bytes"],
                 file_name="fresh_worksheet_pack.pdf",
                 mime="application/pdf",
                 type="primary",
+                key="dl_fresh_pdf_btn",
             )
             preview_list = st.session_state.get("clone_rendered_pages", [])
             if preview_list:
@@ -817,18 +753,6 @@ def render_clone_worksheet_ui(
         )
         if img_files:
             uploaded_slot_imgs = [Image.open(f).convert("RGBA") for f in img_files]
-
-    scan_tag = f"{uploaded_file.name}:{len(raw_bytes)}:{src_img.size}:{bool(replace_imgs and uploaded_slot_imgs)}:{reanalyze_counter}"
-    if is_no_ai_mode and (force_reanalyze or st.session_state.get("clone_auto_scanned_for") != scan_tag):
-        scanned_layout = scan_detected_elements_layout(src_img)
-        if scanned_layout.get("items"):
-            st.session_state["clone_layout"] = scanned_layout
-            st.session_state["clone_clean_tpl"] = erase_slots_and_images(
-                src_img,
-                scanned_layout,
-                erase_images=bool(replace_imgs and uploaded_slot_imgs),
-            )
-            st.session_state["clone_auto_scanned_for"] = scan_tag
 
     scan_strategy = "auto_scan_elements"
     grid_rows = 4
@@ -895,6 +819,39 @@ def render_clone_worksheet_ui(
         with o3:
             no_ai_font_scale = float(st.slider("สเกลขนาดตัวเลข", min_value=0.6, max_value=1.6, value=1.0, step=0.05, key="noai_fscale"))
 
+    scan_tag = (
+        f"{uploaded_file.name}:{len(raw_bytes)}:{src_img.size}:{scan_strategy}:"
+        f"{grid_rows}:{grid_cols}:{blank_raw}:{grid_ymin}:{grid_xmin}:{grid_ymax}:{grid_xmax}:"
+        f"{bool(replace_imgs and uploaded_slot_imgs)}:{reanalyze_counter}"
+    )
+    if is_no_ai_mode and (force_reanalyze or st.session_state.get("clone_auto_scanned_for") != scan_tag):
+        parsed_blanks = _parse_blank_indices(blank_raw, max(1, grid_cols))
+        if scan_strategy.startswith("auto_scan_elements"):
+            scanned_layout = scan_detected_elements_layout(src_img)
+        elif scan_strategy.startswith("exact_row_scan"):
+            scanned_layout = scan_worksheet_slots_exact(
+                src_img,
+                expected_rows=grid_rows,
+                expected_slots_per_row=grid_cols,
+                blank_indices=parsed_blanks,
+            )
+        else:
+            scanned_layout = build_grid_slot_layout(
+                rows=grid_rows,
+                cols_per_row=grid_cols,
+                grid_box_norm=(grid_ymin, grid_xmin, max(grid_ymin + 20.0, grid_ymax), max(grid_xmin + 20.0, grid_xmax)),
+                blank_indices=parsed_blanks,
+                has_image_slot_per_row=bool(replace_imgs),
+            )
+        if scanned_layout.get("items"):
+            st.session_state["clone_layout"] = scanned_layout
+            st.session_state["clone_clean_tpl"] = erase_slots_and_images(
+                src_img,
+                scanned_layout,
+                erase_images=bool(replace_imgs and uploaded_slot_imgs),
+            )
+            st.session_state["clone_auto_scanned_for"] = scan_tag
+
     analyze_btn_label = (
         "1. สแกนหาจุดและสร้างแม่แบบใหม่ (ไม่ใช้ AI)"
         if is_no_ai_mode
@@ -932,6 +889,7 @@ def render_clone_worksheet_ui(
                 )
                 st.session_state["clone_layout"] = layout
                 st.session_state["clone_clean_tpl"] = clean_tpl
+                st.session_state["clone_auto_scanned_for"] = scan_tag
                 st.rerun()
             else:
                 if not api_key:
@@ -1073,16 +1031,18 @@ def render_clone_worksheet_ui(
                     st.session_state["clone_rendered_pages"] = rendered_pages
                     st.session_state["clone_pdf_bytes"] = pdf_bytes
                     st.session_state["clone_pages_probs"] = pages_probs
+                st.rerun()
             except Exception as e:
                 st.error(f"สร้างชุดใบงานใหม่ไม่สำเร็จ: {e}")
 
     if st.session_state.get("clone_pdf_bytes"):
         st.download_button(
-            label="ดาวน์โหลดไฟล์ PDF (US Letter 8.5\" x 11\")",
+            label='ดาวน์โหลดไฟล์ PDF (US Letter 8.5" x 11")',
             data=st.session_state["clone_pdf_bytes"],
             file_name="cloned_worksheet_pack.pdf",
             mime="application/pdf",
             type="primary",
+            key="dl_cloned_pdf_btn",
         )
         preview_list = st.session_state.get("clone_rendered_pages", [])
         if preview_list:
@@ -1099,8 +1059,8 @@ def render_qa_audit_ui(
 ) -> None:
     st.subheader("QA & Sales Audit (ตรวจคุณภาพและวิเคราะห์ความพร้อมขาย)")
 
-    items_to_check = pages_items or st.session_state.get("clone_pages_probs") or []
-    imgs_to_check = sample_images or st.session_state.get("clone_rendered_pages") or []
+    items_to_check = pages_items if pages_items else (st.session_state.get("clone_pages_probs") or [])
+    imgs_to_check = sample_images if sample_images else (st.session_state.get("clone_rendered_pages") or [])
 
     if st.button("เริ่มตรวจสอบคุณภาพทั้งหมด", type="primary", key="btn_run_qa_audit"):
         rule_res = audit_problems_rule_based(items_to_check) if items_to_check else {
