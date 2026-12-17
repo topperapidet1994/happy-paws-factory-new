@@ -10,6 +10,9 @@ from google import genai
 from google.genai import types
 
 
+DEFAULT_CLONER_MODEL = "gemini-3.5-flash-lite"
+
+
 # ---------------------------------------------------------
 # 1. Helper: โหลดฟอนต์และคำนวณขนาดให้พอดีกับกรอบสล็อต
 # ---------------------------------------------------------
@@ -56,7 +59,12 @@ def _fit_text_font(
             return font
     return _load_font(font_path, min_size)
 
-def _norm_to_px(box_2d: Any, img_w: int, img_h: int) -> Optional[Tuple[int, int, int, int]]:
+
+def _norm_to_px(
+    box_2d: Any,
+    img_w: int,
+    img_h: int,
+) -> Optional[Tuple[int, int, int, int]]:
     if not isinstance(box_2d, (list, tuple)) or len(box_2d) != 4:
         return None
     try:
@@ -71,12 +79,13 @@ def _norm_to_px(box_2d: Any, img_w: int, img_h: int) -> Optional[Tuple[int, int,
         return None
     return x1, y1, x2, y2
 
+
 def _candidate_gemini_models(preferred_model: Optional[str] = None) -> List[str]:
-    """สร้างรายชื่อโมเดลสำรอง โดยตัดชื่อรุ่น preview ที่ 404 และรุ่นเก่าออก"""
+    """สร้างรายชื่อโมเดลสำรอง โดยตัดชื่อพรีวิวและรุ่นเก่าที่ทำให้ 404 ออก"""
     models: List[str] = []
     for m in [
         preferred_model,
-        "gemini-3.5-flash-lite",
+        DEFAULT_CLONER_MODEL,
         "gemini-3.5-flash",
     ]:
         if m and str(m).strip():
@@ -86,8 +95,31 @@ def _candidate_gemini_models(preferred_model: Optional[str] = None) -> List[str]
             if cleaned not in models:
                 models.append(cleaned)
     if not models:
-        models.append("gemini-3.5-flash-lite")
+        models.append(DEFAULT_CLONER_MODEL)
     return models
+
+
+def _call_gemini_with_fallback(
+    client: genai.Client,
+    contents: Any,
+    config: types.GenerateContentConfig,
+    preferred_model: Optional[str] = None,
+) -> types.GenerateContentResponse:
+    errors: List[str] = []
+    for m_name in _candidate_gemini_models(preferred_model):
+        try:
+            resp = client.models.generate_content(
+                model=m_name,
+                contents=contents,
+                config=config,
+            )
+            if resp is not None:
+                return resp
+        except Exception as e:
+            errors.append(f"{m_name} -> {e}")
+            continue
+    raise RuntimeError(" | ".join(errors) if errors else "ไม่พบโมเดลที่พร้อมใช้งาน")
+
 
 # ---------------------------------------------------------
 # 2. วิเคราะห์โครงสร้างใบงานแบบกำหนดกรอบสล็อต (Number/Text Slots + Image Slot)
@@ -140,28 +172,20 @@ Rules:
 - Do NOT include page title, Name/Date header, or top instructions in `items`.
 """
 
-    response = None
-    last_error: Optional[Exception] = None
-    for m_name in _candidate_gemini_models(model_name):
-        try:
-            response = client.models.generate_content(
-                model=m_name,
-                contents=[image.convert("RGB"), prompt],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.1,
-                ),
-            )
-            if response is not None:
-                break
-        except Exception as e:
-            last_error = e
-            continue
-
-    if response is None:
-        raise RuntimeError(
-            f"เรียก Gemini Vision ไม่สำเร็จ (ตรวจสอบ API Key, Quota หรือชื่อโมเดล): {last_error}"
+    try:
+        response = _call_gemini_with_fallback(
+            client=client,
+            contents=[image.convert("RGB"), prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1,
+            ),
+            preferred_model=model_name,
         )
+    except Exception as e:
+        raise RuntimeError(
+            f"เรียก Gemini Vision ไม่สำเร็จ (ตรวจสอบ API Key, Quota หรือชื่อโมเดล): {e}"
+        ) from e
 
     raw_text = response.text or "{}"
     try:
@@ -323,28 +347,20 @@ Rules:
 }}
 """
 
-    response = None
-    last_error: Optional[Exception] = None
-    for m_name in _candidate_gemini_models(model_name):
-        try:
-            response = client.models.generate_content(
-                model=m_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.6,
-                ),
-            )
-            if response is not None:
-                break
-        except Exception as e:
-            last_error = e
-            continue
-
-    if response is None:
-        raise RuntimeError(
-            f"เรียก Gemini เจนโจทย์ใหม่ไม่สำเร็จ (ตรวจสอบ API Key, Quota หรือชื่อโมเดล): {last_error}"
+    try:
+        response = _call_gemini_with_fallback(
+            client=client,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.6,
+            ),
+            preferred_model=model_name,
         )
+    except Exception as e:
+        raise RuntimeError(
+            f"เรียก Gemini เจนโจทย์ใหม่ไม่สำเร็จ (ตรวจสอบ API Key, Quota หรือชื่อโมเดล): {e}"
+        ) from e
 
     raw_text = response.text or "{}"
     try:
@@ -374,7 +390,6 @@ Rules:
 # ---------------------------------------------------------
 # 5. วาดตัวเลขใหม่และรูปภาพใหม่ลงตามกรอบสล็อตเดิมเป๊ะๆ
 # ---------------------------------------------------------
-
 def render_cloned_page(
     clean_template: Image.Image,
     layout_data: Dict[str, Any],
@@ -423,7 +438,6 @@ def render_cloned_page(
         slot_ans = prob.get("slot_answers") or []
 
         if raw_slots:
-            # จับคู่สล็อตเดิมกับค่าตามลำดับ slot_index หรือ index เดิม แล้วเรียงตามพิกัดซ้ายไปขวา
             paired = []
             for s_i, sl in enumerate(raw_slots):
                 s_px = _norm_to_px(sl.get("box"), img_w, img_h)
@@ -523,6 +537,7 @@ def render_cloned_page(
         )
 
     return img
+
 
 # ---------------------------------------------------------
 # 6. Export เป็น PDF ขนาด US Letter (8.5" x 11")
