@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import random
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -122,7 +123,218 @@ def _call_gemini_with_fallback(
 
 
 # ---------------------------------------------------------
-# 2. วิเคราะห์โครงสร้างใบงานแบบกำหนดกรอบสล็อต (Number/Text Slots + Image Slot)
+# 2. โหมดไม่ใช้ AI: สร้างกรอบสล็อตจากตารางและสุ่มโจทย์ใหม่
+# ---------------------------------------------------------
+def build_grid_slot_layout(
+    rows: int = 4,
+    cols_per_row: int = 5,
+    grid_box_norm: Tuple[float, float, float, float] = (240.0, 120.0, 880.0, 880.0),
+    blank_indices: Optional[List[int]] = None,
+    has_image_slot_per_row: bool = False,
+    image_col_width_ratio: float = 0.14,
+) -> Dict[str, Any]:
+    """
+    สร้างโครงสร้าง layout แบบกำหนดกรอบสล็อตเองโดยไม่ใช้ AI
+    blank_indices: ตำแหน่งช่อง (เริ่มที่ 1) ที่เว้นว่างให้นักเรียนเติม เช่น [2, 4]
+    """
+    blanks = set(blank_indices or [2, 4])
+    g_ymin, g_xmin, g_ymax, g_xmax = grid_box_norm
+    total_h = g_ymax - g_ymin
+    total_w = g_xmax - g_xmin
+    row_h = total_h / max(1, rows)
+
+    items: List[Dict[str, Any]] = []
+    for r in range(rows):
+        ry1 = g_ymin + r * row_h + row_h * 0.12
+        ry2 = g_ymin + (r + 1) * row_h - row_h * 0.12
+
+        image_box = None
+        slots_xmin = g_xmin
+        if has_image_slot_per_row:
+            img_w_norm = total_w * image_col_width_ratio
+            image_box = [
+                round(ry1, 1),
+                round(g_xmin, 1),
+                round(ry2, 1),
+                round(g_xmin + img_w_norm * 0.85, 1),
+            ]
+            slots_xmin = g_xmin + img_w_norm
+
+        slots_total_w = g_xmax - slots_xmin
+        col_w = slots_total_w / max(1, cols_per_row)
+
+        slots: List[Dict[str, Any]] = []
+        for c in range(cols_per_row):
+            slot_no = c + 1
+            sx1 = slots_xmin + c * col_w + col_w * 0.10
+            sx2 = slots_xmin + (c + 1) * col_w - col_w * 0.10
+            slots.append({
+                "slot_index": slot_no,
+                "is_blank": slot_no in blanks,
+                "value": "",
+                "box": [round(ry1, 1), round(sx1, 1), round(ry2, 1), round(sx2, 1)],
+            })
+
+        items.append({
+            "id": r + 1,
+            "problem_box": [round(ry1, 1), round(slots_xmin, 1), round(ry2, 1), round(g_xmax, 1)],
+            "image_box": image_box,
+            "slots": slots,
+        })
+
+    return {
+        "mode": "rule_grid_no_ai",
+        "worksheet_type": f"{cols_per_row}-slot sequence/math grid",
+        "items": items,
+    }
+
+
+def generate_problems_no_ai(
+    layout_data: Dict[str, Any],
+    num_pages: int = 5,
+    mode: str = "sequence",
+    min_val: int = 1,
+    max_val: int = 30,
+    step: int = 1,
+    seed: Optional[int] = None,
+) -> List[List[Dict[str, Any]]]:
+    """สุ่มโจทย์ใหม่และเฉลยตามกติกา Python โดยไม่พึ่ง AI"""
+    rng = random.Random(seed)
+    items = layout_data.get("items", [])
+    pages: List[List[Dict[str, Any]]] = []
+    seen_signatures = set()
+
+    for _ in range(max(1, int(num_pages))):
+        page_probs: List[Dict[str, Any]] = []
+        for it in items:
+            slots = it.get("slots") or []
+            n_slots = max(1, len(slots))
+
+            full_vals: List[str] = []
+            for _attempt in range(50):
+                if mode == "addition" and n_slots >= 3:
+                    a = rng.randint(min_val, max_val)
+                    b = rng.randint(min_val, max_val)
+                    ans = a + b
+                    full_vals = [str(a), "+", str(b), "=", str(ans)][:n_slots]
+                    while len(full_vals) < n_slots:
+                        full_vals.append("")
+                elif mode == "subtraction" and n_slots >= 3:
+                    a = rng.randint(max(min_val + 1, 2), max_val)
+                    b = rng.randint(min_val, max(min_val, a - 1))
+                    ans = a - b
+                    full_vals = [str(a), "-", str(b), "=", str(ans)][:n_slots]
+                    while len(full_vals) < n_slots:
+                        full_vals.append("")
+                else:
+                    actual_step = step if step != 0 else 1
+                    span = actual_step * (n_slots - 1)
+                    if actual_step > 0:
+                        start_max = max(min_val, max_val - span)
+                        start = rng.randint(min_val, start_max) if start_max >= min_val else min_val
+                    else:
+                        start_min = min(max_val, min_val - span)
+                        start = rng.randint(start_min, max_val) if max_val >= start_min else max_val
+                    full_vals = [str(start + i * actual_step) for i in range(n_slots)]
+
+                sig = tuple(full_vals)
+                if sig not in seen_signatures:
+                    seen_signatures.add(sig)
+                    break
+
+            shown_vals = [
+                "" if bool(sl.get("is_blank", False)) else (full_vals[i] if i < len(full_vals) else "")
+                for i, sl in enumerate(slots)
+            ]
+            page_probs.append({
+                "prompt": " ".join(v if v else "_" for v in shown_vals),
+                "answer": " ".join(full_vals),
+                "slot_values": shown_vals,
+                "slot_answers": full_vals,
+            })
+        pages.append(page_probs)
+
+    return pages
+
+
+def draw_debug_slots(base_img: Image.Image, layout_data: Dict[str, Any]) -> Image.Image:
+    """วาดกรอบสล็อตและกรอบรูปภาพทับบนภาพเพื่อตรวจสอบตำแหน่ง"""
+    canvas = base_img.copy().convert("RGB")
+    draw = ImageDraw.Draw(canvas)
+    w, h = canvas.size
+
+    for it in layout_data.get("items", []):
+        item_id = it.get("id", "?")
+        img_px = _norm_to_px(it.get("image_box"), w, h)
+        if img_px:
+            ix1, iy1, ix2, iy2 = img_px
+            draw.rectangle([ix1, iy1, ix2, iy2], outline=(140, 40, 200), width=2)
+            draw.text((ix1 + 2, max(0, iy1 - 12)), f"IMG#{item_id}", fill=(140, 40, 200))
+
+        for idx, sl in enumerate(it.get("slots") or [], start=1):
+            s_px = _norm_to_px(sl.get("box"), w, h)
+            if not s_px:
+                continue
+            x1, y1, x2, y2 = s_px
+            is_blank = bool(sl.get("is_blank", False))
+            color = (230, 110, 0) if is_blank else (0, 102, 220)
+            draw.rectangle([x1, y1, x2, y2], outline=color, width=2)
+            draw.text((x1 + 2, max(0, y1 - 12)), f"{item_id}:{idx}{'B' if is_blank else ''}", fill=color)
+
+    return canvas
+
+
+def erase_slots_and_images(
+    original_img: Image.Image,
+    layout_data: Dict[str, Any],
+    erase_images: bool = False,
+) -> Image.Image:
+    """ลบเฉพาะช่องตัวเลขที่ไม่ใช่ช่องว่างและ/หรือกรอบรูปภาพแบบไม่ใช้ AI"""
+    return create_clean_template(
+        original_image=original_img,
+        layout_data=layout_data,
+        pad=1,
+        erase_image_slots=erase_images,
+    )
+
+
+def render_page_no_ai(
+    clean_template: Image.Image,
+    layout_data: Dict[str, Any],
+    page_probs: List[Dict[str, Any]],
+    is_answer_key: bool = False,
+    font_path: Optional[str] = None,
+    slot_images: Optional[List[Image.Image]] = None,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> Image.Image:
+    """เรนเดอร์หน้าใบงานด้วยโหมดกำหนดสล็อตแบบไม่ใช้ AI พร้อมรองรับ offset แกน X/Y"""
+    per_item = len(layout_data.get("items", []))
+    offsets: Dict[str, Tuple[int, int]] = {}
+    for idx, it in enumerate(layout_data.get("items", [])):
+        item_id = it.get("id", idx + 1)
+        for s_i, sl in enumerate(it.get("slots") or []):
+            slot_no = sl.get("slot_index", s_i + 1)
+            offsets[f"{item_id}:{slot_no}"] = (offset_x, offset_y)
+
+    return render_cloned_page(
+        clean_template=clean_template,
+        layout_data=layout_data,
+        page_problems=page_probs[:per_item] if per_item else page_probs,
+        is_answer_key=is_answer_key,
+        font_path=font_path,
+        slot_images=slot_images,
+        slot_offsets=offsets,
+    )
+
+
+def pages_to_us_letter_pdf(pages: List[Image.Image], dpi: int = 200) -> bytes:
+    """แปลงรายการหน้าภาพเป็นไฟล์ PDF ขนาด US Letter (8.5\" x 11\")"""
+    return export_cloned_pdf(pages=pages, dpi=dpi)
+
+
+# ---------------------------------------------------------
+# 3. โหมด AI: วิเคราะห์โครงสร้างใบงานแบบกำหนดกรอบสล็อต
 # ---------------------------------------------------------
 def analyze_worksheet_layout(
     image: Image.Image,
@@ -203,7 +415,7 @@ Rules:
 
 
 # ---------------------------------------------------------
-# 3. ลบเฉพาะตัวเลข/รูปภาพในสล็อตให้เนียนกับพื้นหลังเดิม
+# 4. ลบเฉพาะตัวเลข/รูปภาพในสล็อตให้เนียนกับพื้นหลังเดิม
 # ---------------------------------------------------------
 def erase_region_smooth(
     img_arr: np.ndarray,
@@ -289,7 +501,7 @@ def create_clean_template(
 
 
 # ---------------------------------------------------------
-# 4. เจนชุดโจทย์ใหม่ตามโครงสร้างสล็อตของแต่ละข้อ
+# 5. โหมด AI: เจนชุดโจทย์ใหม่ตามโครงสร้างสล็อตของแต่ละข้อ
 # ---------------------------------------------------------
 def generate_cloned_problems(
     layout_data: Dict[str, Any],
@@ -388,7 +600,7 @@ Rules:
 
 
 # ---------------------------------------------------------
-# 5. วาดตัวเลขใหม่และรูปภาพใหม่ลงตามกรอบสล็อตเดิมเป๊ะๆ
+# 6. วาดตัวเลขใหม่และรูปภาพใหม่ลงตามกรอบสล็อตเดิมเป๊ะๆ
 # ---------------------------------------------------------
 def render_cloned_page(
     clean_template: Image.Image,
@@ -540,7 +752,7 @@ def render_cloned_page(
 
 
 # ---------------------------------------------------------
-# 6. Export เป็น PDF ขนาด US Letter (8.5" x 11")
+# 7. Export เป็น PDF ขนาด US Letter (8.5" x 11")
 # ---------------------------------------------------------
 def export_cloned_pdf(
     pages: List[Image.Image],
