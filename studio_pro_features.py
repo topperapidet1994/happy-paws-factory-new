@@ -16,6 +16,8 @@ from worksheet_cloner import (
     render_cloned_page,
     export_cloned_pdf,
     build_grid_slot_layout,
+    scan_detected_elements_layout,
+    scan_worksheet_slots_exact,
     generate_problems_no_ai,
     draw_debug_slots,
     erase_slots_and_images,
@@ -505,12 +507,12 @@ def _parse_blank_indices(raw_str: str, max_cols: int) -> List[int]:
 
 def render_clone_worksheet_ui(api_key: str) -> None:
     st.subheader("Clone Worksheet (กำหนดกรอบสล็อต & ก็อปปี้รูปแบบ)")
-    st.caption("อัปโหลดใบงาน -> กำหนดหรือวิเคราะห์กรอบสล็อต (ตัวเลข/ช่องว่าง/รูป) -> ลบเฉพาะจุดที่เปลี่ยน -> เจนใหม่ตรงตำแหน่งเดิม")
+    st.caption("อัปโหลดใบงาน -> สแกนหาตำแหน่งและขนาดตัวเลขจริงก่อน -> ลบเฉพาะจุดที่เปลี่ยน -> เจนใหม่ตรงตำแหน่งเดิม")
 
     clone_mode = st.radio(
         "โหมดการทำงาน",
         [
-            "โหมดไม่ใช้ AI (กำหนดกรอบแถว/ช่อง & สุ่มโจทย์เอง)",
+            "โหมดไม่ใช้ AI (สแกนจุดจริง & สุ่มโจทย์เอง)",
             "โหมด AI (วิเคราะห์กรอบและเจนโจทย์ด้วย Gemini)",
         ],
         index=0,
@@ -548,7 +550,21 @@ def render_clone_worksheet_ui(api_key: str) -> None:
 
     active_model = _get_active_gemini_model()
 
-    # ตัวแปรตั้งค่าสำหรับโหมดไม่ใช้ AI
+    # สแกนหาชิ้นส่วนและจุดจริงจากภาพก่อนเสมอเมื่ออัปโหลดไฟล์ใหม่หรือเปลี่ยนโหมดสแกน
+    scan_tag = f"{uploaded_file.name}:{src_img.size}:{bool(replace_imgs and uploaded_slot_imgs)}"
+    if is_no_ai_mode and st.session_state.get("clone_auto_scanned_for") != scan_tag:
+        scanned_layout = scan_detected_elements_layout(src_img)
+        if scanned_layout.get("items"):
+            st.session_state["clone_layout"] = scanned_layout
+            st.session_state["clone_clean_tpl"] = erase_slots_and_images(
+                src_img,
+                scanned_layout,
+                erase_images=bool(replace_imgs and uploaded_slot_imgs),
+            )
+            st.session_state["clone_auto_scanned_for"] = scan_tag
+
+    # ตัวแปรตั้งค่าสำหรับปรับแต่งเพิ่มเติมในโหมดไม่ใช้ AI
+    scan_strategy = "auto_scan_elements"
     grid_rows = 4
     grid_cols = 5
     blank_raw = "2, 4"
@@ -562,9 +578,20 @@ def render_clone_worksheet_ui(api_key: str) -> None:
     no_ai_step = 1
     no_ai_offset_x = 0
     no_ai_offset_y = 0
+    no_ai_font_scale = 1.0
 
     if is_no_ai_mode:
-        st.markdown("#### ตั้งค่ากรอบสล็อตและกติกาการสุ่มโจทย์ (ไม่ใช้ AI)")
+        st.markdown("#### ปรับแต่งผลสแกน / กติกาการสุ่มโจทย์ (ไม่ใช้ AI)")
+        scan_strategy = st.selectbox(
+            "วิธีหาจุดสล็อต",
+            [
+                "auto_scan_elements (สแกนชิ้นส่วนจริงในภาพอัตโนมัติ)",
+                "exact_row_scan (สแกนแถว+ช่องตามจำนวนแถว/ช่อง)",
+                "manual_grid (กำหนดกรอบตารางเอง)",
+            ],
+            index=0,
+            key="noai_scan_strategy",
+        )
         g1, g2, g3 = st.columns(3)
         with g1:
             grid_rows = int(st.number_input("จำนวนแถว (Rows)", min_value=1, max_value=15, value=4, key="noai_rows"))
@@ -573,15 +600,16 @@ def render_clone_worksheet_ui(api_key: str) -> None:
         with g3:
             blank_raw = st.text_input("ตำแหน่งช่องว่าง (เริ่มที่ 1)", value="2, 4", key="noai_blanks")
 
-        p1, p2, p3, p4 = st.columns(4)
-        with p1:
-            grid_ymin = float(st.number_input("ขอบบนตาราง (0-1000)", min_value=0.0, max_value=950.0, value=240.0, step=10.0, key="noai_ymin"))
-        with p2:
-            grid_xmin = float(st.number_input("ขอบซ้ายตาราง (0-1000)", min_value=0.0, max_value=950.0, value=120.0, step=10.0, key="noai_xmin"))
-        with p3:
-            grid_ymax = float(st.number_input("ขอบล่างตาราง (0-1000)", min_value=50.0, max_value=1000.0, value=880.0, step=10.0, key="noai_ymax"))
-        with p4:
-            grid_xmax = float(st.number_input("ขอบขวาตาราง (0-1000)", min_value=50.0, max_value=1000.0, value=880.0, step=10.0, key="noai_xmax"))
+        if scan_strategy == "manual_grid (กำหนดกรอบตารางเอง)":
+            p1, p2, p3, p4 = st.columns(4)
+            with p1:
+                grid_ymin = float(st.number_input("ขอบบนตาราง (0-1000)", min_value=0.0, max_value=950.0, value=240.0, step=10.0, key="noai_ymin"))
+            with p2:
+                grid_xmin = float(st.number_input("ขอบซ้ายตาราง (0-1000)", min_value=0.0, max_value=950.0, value=120.0, step=10.0, key="noai_xmin"))
+            with p3:
+                grid_ymax = float(st.number_input("ขอบล่างตาราง (0-1000)", min_value=50.0, max_value=1000.0, value=880.0, step=10.0, key="noai_ymax"))
+            with p4:
+                grid_xmax = float(st.number_input("ขอบขวาตาราง (0-1000)", min_value=50.0, max_value=1000.0, value=880.0, step=10.0, key="noai_xmax"))
 
         m1, m2, m3, m4 = st.columns(4)
         with m1:
@@ -593,27 +621,40 @@ def render_clone_worksheet_ui(api_key: str) -> None:
         with m4:
             no_ai_step = int(st.number_input("ระยะห่างลำดับ (Step)", min_value=-20, max_value=20, value=1, key="noai_step"))
 
-        o1, o2 = st.columns(2)
+        o1, o2, o3 = st.columns(3)
         with o1:
-            no_ai_offset_x = int(st.slider("ขยับตำแหน่งตัวเลขแกน X (px)", min_value=-80, max_value=80, value=0, step=2, key="noai_off_x"))
+            no_ai_offset_x = int(st.slider("ขยับแกน X (px)", min_value=-80, max_value=80, value=0, step=2, key="noai_off_x"))
         with o2:
-            no_ai_offset_y = int(st.slider("ขยับตำแหน่งตัวเลขแกน Y (px)", min_value=-80, max_value=80, value=0, step=2, key="noai_off_y"))
+            no_ai_offset_y = int(st.slider("ขยับแกน Y (px)", min_value=-80, max_value=80, value=0, step=2, key="noai_off_y"))
+        with o3:
+            no_ai_font_scale = float(st.slider("สเกลขนาดตัวเลข", min_value=0.6, max_value=1.6, value=1.0, step=0.05, key="noai_fscale"))
 
     analyze_btn_label = (
-        "1. สร้างกรอบสล็อตจากตารางและลบจุดเก่า (ไม่ใช้ AI)"
+        "1. สแกนหาจุดและสร้างแม่แบบใหม่ (ไม่ใช้ AI)"
         if is_no_ai_mode
         else "1. วิเคราะห์กรอบสล็อตและสร้างแม่แบบ"
     )
     if st.button(analyze_btn_label, key="btn_clone_analyze"):
         try:
             if is_no_ai_mode:
-                layout = build_grid_slot_layout(
-                    rows=grid_rows,
-                    cols_per_row=grid_cols,
-                    grid_box_norm=(grid_ymin, grid_xmin, max(grid_ymin + 20.0, grid_ymax), max(grid_xmin + 20.0, grid_xmax)),
-                    blank_indices=_parse_blank_indices(blank_raw, grid_cols),
-                    has_image_slot_per_row=bool(replace_imgs),
-                )
+                parsed_blanks = _parse_blank_indices(blank_raw, max(1, grid_cols))
+                if scan_strategy.startswith("auto_scan_elements"):
+                    layout = scan_detected_elements_layout(src_img)
+                elif scan_strategy.startswith("exact_row_scan"):
+                    layout = scan_worksheet_slots_exact(
+                        src_img,
+                        expected_rows=grid_rows,
+                        expected_slots_per_row=grid_cols,
+                        blank_indices=parsed_blanks,
+                    )
+                else:
+                    layout = build_grid_slot_layout(
+                        rows=grid_rows,
+                        cols_per_row=grid_cols,
+                        grid_box_norm=(grid_ymin, grid_xmin, max(grid_ymin + 20.0, grid_ymax), max(grid_xmin + 20.0, grid_xmax)),
+                        blank_indices=parsed_blanks,
+                        has_image_slot_per_row=bool(replace_imgs),
+                    )
                 clean_tpl = erase_slots_and_images(
                     src_img,
                     layout,
@@ -699,6 +740,7 @@ def render_clone_worksheet_ui(api_key: str) -> None:
                                 slot_images=active_slot_imgs,
                                 offset_x=no_ai_offset_x,
                                 offset_y=no_ai_offset_y,
+                                font_scale=no_ai_font_scale,
                             )
                             for p_probs in pages_probs
                         ]
@@ -713,6 +755,7 @@ def render_clone_worksheet_ui(api_key: str) -> None:
                                         slot_images=active_slot_imgs,
                                         offset_x=no_ai_offset_x,
                                         offset_y=no_ai_offset_y,
+                                        font_scale=no_ai_font_scale,
                                     )
                                 )
                         pdf_bytes = pages_to_us_letter_pdf(rendered_pages, dpi=200)
