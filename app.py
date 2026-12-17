@@ -528,7 +528,6 @@ def _inspect_actual_worksheet_packet(pages: list) -> dict:
 
         inst_t = str(getattr(p, "instruction", "") or "").strip()
         lay_id = getattr(p, "layout_id", 0)
-        acc_hex = str(getattr(p, "accent_hex", "") or "").strip()
 
         extra = getattr(p, "extra", None)
         st_name = ""
@@ -577,7 +576,6 @@ def _inspect_actual_worksheet_packet(pages: list) -> dict:
             "instruction": inst_t,
             "format_kind": fkind,
             "layout_id": lay_id,
-            "accent_hex": acc_hex,
             "logizz_style": st_name,
             "item_count": item_cnt,
             "first_sample": first_sample,
@@ -2105,11 +2103,26 @@ def _build_standard_artifacts(
     }
 
 
+def _clear_clone_session_keys(keep_counter: bool = True) -> None:
+    keys_to_clear = {
+        "fresh_pattern",
+        "clone_layout",
+        "clone_clean_tpl",
+        "clone_rendered_pages",
+        "clone_pdf_bytes",
+        "clone_pages_probs",
+        "clone_auto_scanned_for",
+        "clone_active_fingerprint",
+    }
+    for k in list(st.session_state.keys()):
+        ks = str(k)
+        if k in keys_to_clear or ks.startswith(("fp_title_", "fp_grade_", "fp_activity_", "fp_items_per_page_", "fp_slots_per_item_", "fp_blanks_", "fp_min_", "fp_max_", "fp_step_", "fp_inst_", "fresh_num_pages_", "fresh_inc_key_", "btn_fresh_generate_")):
+            if keep_counter and k == "clone_reanalyze_counter":
+                continue
+            st.session_state.pop(k, None)
+
+
 def _sync_clone_state_when_file_or_reanalyze_changes() -> int:
-    """
-    ตรวจสอบว่าไฟล์ที่อัปโหลดในโหมด Clone มีการเปลี่ยนไฟล์หรือกดปุ่มวิเคราะห์ซ้ำหรือไม่
-    หากเปลี่ยนไฟล์หรือกดวิเคราะห์ซ้ำ จะล้างผลวิเคราะห์/พรีวิวเก่าทิ้งทันทีเพื่อให้วิเคราะห์ใหม่ทุกครั้ง
-    """
     reanalyze_cnt = int(st.session_state.get("clone_reanalyze_counter", 0))
     file_sig = ""
     for k, v in st.session_state.items():
@@ -2128,20 +2141,7 @@ def _sync_clone_state_when_file_or_reanalyze_changes() -> int:
     cur_sig = f"{file_sig}|run={reanalyze_cnt}"
     if st.session_state.get("last_clone_upload_sig") != cur_sig:
         st.session_state["last_clone_upload_sig"] = cur_sig
-        for stale_key in list(st.session_state.keys()):
-            if any(
-                tag in str(stale_key).lower()
-                for tag in (
-                    "clone_analysis",
-                    "cloned_layout",
-                    "cloned_pages",
-                    "clean_template",
-                    "clone_preview",
-                    "scanned_pattern",
-                )
-            ):
-                if stale_key != "clone_reanalyze_counter":
-                    st.session_state.pop(stale_key, None)
+        _clear_clone_session_keys(keep_counter=True)
         st.session_state.pop("std_art_cache_key", None)
     return reanalyze_cnt
 
@@ -2149,17 +2149,17 @@ def _sync_clone_state_when_file_or_reanalyze_changes() -> int:
 def _invoke_clone_worksheet_ui(
     api_key: str,
     reanalyze_counter: int = 0,
+    force_reanalyze: bool = False,
 ):
-    """เรียก render_clone_worksheet_ui อย่างปลอดภัย รองรับทั้งเวอร์ชันที่มีพารามิเตอร์เพิ่มเติมและเวอร์ชันมาตรฐาน"""
     try:
         sig = inspect.signature(render_clone_worksheet_ui)
         kwargs: dict = {}
         if "api_key" in sig.parameters:
             kwargs["api_key"] = api_key
         if "force_reanalyze" in sig.parameters:
-            kwargs["force_reanalyze"] = True
+            kwargs["force_reanalyze"] = bool(force_reanalyze)
         if "reanalyze_counter" in sig.parameters:
-            kwargs["reanalyze_counter"] = reanalyze_counter
+            kwargs["reanalyze_counter"] = int(reanalyze_counter)
         return render_clone_worksheet_ui(**kwargs)
     except TypeError:
         return render_clone_worksheet_ui(api_key=api_key)
@@ -2219,9 +2219,14 @@ if "gh_manage_msg" not in st.session_state:
     st.session_state["gh_manage_msg"] = ""
 if "clone_reanalyze_counter" not in st.session_state:
     st.session_state["clone_reanalyze_counter"] = 0
+if "clone_force_next_run" not in st.session_state:
+    st.session_state["clone_force_next_run"] = False
 
-from studio_patches import apply_studio_patches
-apply_studio_patches()
+try:
+    from studio_patches import apply_studio_patches
+    apply_studio_patches()
+except Exception:
+    pass
 
 active_logo_bytes = _load_persistent_logo_bytes()
 
@@ -2396,8 +2401,12 @@ with st.sidebar:
         topic_choice = "ALL_IN_GRADE"
         selected_topics = all_t_keys
 
-    if "frame_dropdown_main" not in st.session_state:
-        st.session_state["frame_dropdown_main"] = st.session_state["active_frame_choice"]
+    if "frame_dropdown_main" not in st.session_state or st.session_state["frame_dropdown_main"] not in FRAME_OPTIONS:
+        st.session_state["frame_dropdown_main"] = (
+            st.session_state["active_frame_choice"]
+            if st.session_state["active_frame_choice"] in FRAME_OPTIONS
+            else list(FRAME_OPTIONS.keys())[0]
+        )
 
     frame_style = st.selectbox(
         "สไตล์กรอบ (Frame Style — แสดงผลทันที)",
@@ -2996,7 +3005,7 @@ section_labels = [
     "🩺 QA & Sales Audit (ตรวจก่อนขาย)",
 ]
 
-if "current_section" not in st.session_state:
+if st.session_state.get("current_section") not in section_labels:
     st.session_state["current_section"] = section_labels[0]
 
 selected_section = st.radio(
@@ -3208,10 +3217,16 @@ elif selected_section == section_labels[1]:
             st.rerun()
 
     with p1_c2:
+        frame_keys_list = list(FRAME_OPTIONS.keys())
+        cur_fr_choice = (
+            st.session_state["active_frame_choice"]
+            if st.session_state["active_frame_choice"] in frame_keys_list
+            else frame_keys_list[0]
+        )
         quick_frame = st.selectbox(
             "🖼️ กรอบใบงาน",
-            list(FRAME_OPTIONS.keys()),
-            index=list(FRAME_OPTIONS.keys()).index(st.session_state["active_frame_choice"]),
+            frame_keys_list,
+            index=frame_keys_list.index(cur_fr_choice),
             key="quick_1p_frame",
         )
         if quick_frame != st.session_state["active_frame_choice"]:
@@ -3376,28 +3391,18 @@ elif selected_section == section_labels[4]:
         )
     with cl_top2:
         if st.button("🔄 ล้างผลเดิม & วิเคราะห์ไฟล์ใหม่", key="force_reanalyze_clone_btn", use_container_width=True):
-            st.session_state["clone_reanalyze_counter"] = reanalyze_cnt + 1
-            for stale_key in list(st.session_state.keys()):
-                if any(
-                    tag in str(stale_key).lower()
-                    for tag in (
-                        "clone_analysis",
-                        "cloned_layout",
-                        "cloned_pages",
-                        "clean_template",
-                        "clone_preview",
-                        "scanned_pattern",
-                    )
-                ):
-                    if stale_key != "clone_reanalyze_counter":
-                        st.session_state.pop(stale_key, None)
+            st.session_state["clone_reanalyze_counter"] = int(st.session_state.get("clone_reanalyze_counter", 0)) + 1
+            st.session_state["clone_force_next_run"] = True
+            _clear_clone_session_keys(keep_counter=True)
             st.session_state.pop("std_art_cache_key", None)
             st.rerun()
 
+    force_flag = bool(st.session_state.pop("clone_force_next_run", False))
     conn_now = st.session_state.get("gemini_conn_state", {})
     _invoke_clone_worksheet_ui(
         api_key=conn_now.get("api_key") or active_gemini_key,
         reanalyze_counter=int(st.session_state.get("clone_reanalyze_counter", 0)),
+        force_reanalyze=force_flag,
     )
 
 else:
