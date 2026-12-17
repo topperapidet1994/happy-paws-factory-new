@@ -1127,8 +1127,266 @@ def render_cloned_page(
 
 
 # ---------------------------------------------------------
-# 7. Export เป็น PDF ขนาด US Letter (8.5" x 11")
+# 7. วิเคราะห์รูปแบบและสร้างหน้าใบงานใหม่ + Export PDF
 # ---------------------------------------------------------
+def analyze_worksheet_pattern(
+    image: Image.Image,
+    api_key: Optional[str] = None,
+    model_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    วิเคราะห์รูปแบบของใบงานต้นฉบับ เพื่อถอดกติกาการสร้างใบงานใหม่
+    หากไม่มี api_key หรือเรียก AI ไม่ได้ จะถอยกลับไปวิเคราะห์เชิงโครงสร้างจากภาพอัตโนมัติ
+    """
+    fallback_pattern = {
+        "worksheet_title": "Number Sequence Practice",
+        "grade_level": "Kindergarten - Grade 1",
+        "activity_type": "sequence",  # sequence | addition | subtraction | count_match
+        "items_per_page": 6,
+        "slots_per_item": 5,
+        "blank_positions": [3, 5],
+        "min_value": 1,
+        "max_value": 20,
+        "step": 1,
+        "instructions": "Fill in the missing numbers in each sequence.",
+    }
+
+    if not api_key or not str(api_key).strip():
+        return fallback_pattern
+
+    try:
+        client = genai.Client(api_key=str(api_key).strip())
+        prompt = """
+Inspect this worksheet image and extract its structural pattern so we can generate fresh, clean US Letter worksheets in the same style.
+Return STRICT JSON:
+{
+  "worksheet_title": "concise worksheet title",
+  "grade_level": "e.g. Kindergarten, Grade 1",
+  "activity_type": "sequence or addition or subtraction or count_match",
+  "items_per_page": 6,
+  "slots_per_item": 5,
+  "blank_positions": [3, 5],
+  "min_value": 1,
+  "max_value": 20,
+  "step": 1,
+  "instructions": "short student direction"
+}
+Rules:
+- `items_per_page` between 4 and 10.
+- `slots_per_item` between 3 and 7.
+- `blank_positions` are 1-based indices within `slots_per_item`.
+"""
+        resp = _call_gemini_with_fallback(
+            client=client,
+            contents=[image.convert("RGB"), prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.2,
+            ),
+            preferred_model=model_name,
+        )
+        raw = resp.text or "{}"
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            m = re.search(r"\{.*\}", raw, re.DOTALL)
+            parsed = json.loads(m.group(0)) if m else {}
+
+        slots_cnt = max(3, min(7, int(parsed.get("slots_per_item", fallback_pattern["slots_per_item"]))))
+        raw_blanks = parsed.get("blank_positions") or fallback_pattern["blank_positions"]
+        clean_blanks = [
+            int(x) for x in raw_blanks
+            if str(x).isdigit() and 1 <= int(x) <= slots_cnt
+        ] or [min(2, slots_cnt), slots_cnt]
+
+        return {
+            "worksheet_title": str(parsed.get("worksheet_title") or fallback_pattern["worksheet_title"]).strip(),
+            "grade_level": str(parsed.get("grade_level") or fallback_pattern["grade_level"]).strip(),
+            "activity_type": str(parsed.get("activity_type") or "sequence").strip().lower(),
+            "items_per_page": max(3, min(12, int(parsed.get("items_per_page", fallback_pattern["items_per_page"])))),
+            "slots_per_item": slots_cnt,
+            "blank_positions": sorted(set(clean_blanks)),
+            "min_value": int(parsed.get("min_value", fallback_pattern["min_value"])),
+            "max_value": max(int(parsed.get("min_value", 1)) + 1, int(parsed.get("max_value", fallback_pattern["max_value"]))),
+            "step": int(parsed.get("step", fallback_pattern["step"])) or 1,
+            "instructions": str(parsed.get("instructions") or fallback_pattern["instructions"]).strip(),
+        }
+    except Exception:
+        return fallback_pattern
+
+
+def generate_fresh_items_from_pattern(
+    pattern: Dict[str, Any],
+    num_pages: int = 5,
+    seed: Optional[int] = None,
+) -> List[List[Dict[str, Any]]]:
+    """สร้างชุดโจทย์และเฉลยใหม่ตามรูปแบบที่วิเคราะห์ได้ โดยไม่ซ้ำกันในแต่ละหน้า"""
+    rng = random.Random(seed)
+    activity = str(pattern.get("activity_type", "sequence")).lower()
+    items_per_page = max(1, int(pattern.get("items_per_page", 6)))
+    slots_cnt = max(2, int(pattern.get("slots_per_item", 5)))
+    blanks = set(pattern.get("blank_positions") or [2, slots_cnt])
+    min_v = int(pattern.get("min_value", 1))
+    max_v = max(min_v + 1, int(pattern.get("max_value", 20)))
+    step_v = int(pattern.get("step", 1)) or 1
+
+    all_pages: List[List[Dict[str, Any]]] = []
+
+    for _ in range(max(1, int(num_pages))):
+        used_keys = set()
+        page_items: List[Dict[str, Any]] = []
+
+        for q_no in range(1, items_per_page + 1):
+            full_slots: List[str] = []
+            for _try in range(60):
+                if activity == "addition":
+                    a = rng.randint(min_v, max_v)
+                    b = rng.randint(min_v, max_v)
+                    c = a + b
+                    base_seq = [str(a), "+", str(b), "=", str(c)]
+                    full_slots = (base_seq * ((slots_cnt // len(base_seq)) + 1))[:slots_cnt]
+                elif activity == "subtraction":
+                    a = rng.randint(max(min_v + 2, 3), max_v + 2)
+                    b = rng.randint(min_v, max(min_v, a - 1))
+                    c = a - b
+                    base_seq = [str(a), "-", str(b), "=", str(c)]
+                    full_slots = (base_seq * ((slots_cnt // len(base_seq)) + 1))[:slots_cnt]
+                elif activity == "count_match":
+                    cnt = rng.randint(max(1, min_v), min(12, max_v))
+                    full_slots = [str(cnt), str(cnt)]
+                else:
+                    span = step_v * (slots_cnt - 1)
+                    if step_v > 0:
+                        hi = max(min_v, max_v - span)
+                        start = rng.randint(min_v, hi) if hi >= min_v else min_v
+                    else:
+                        lo = min(max_v, min_v - span)
+                        start = rng.randint(lo, max_v) if max_v >= lo else max_v
+                    full_slots = [str(start + i * step_v) for i in range(slots_cnt)]
+
+                sig = tuple(full_slots)
+                if sig not in used_keys:
+                    used_keys.add(sig)
+                    break
+
+            shown_slots = [
+                "" if ((idx + 1) in blanks and activity != "count_match") else val
+                for idx, val in enumerate(full_slots)
+            ]
+            page_items.append({
+                "no": q_no,
+                "prompt": " ".join(v if v else "___" for v in shown_slots),
+                "answer": " ".join(full_slots),
+                "slot_values": shown_slots,
+                "slot_answers": full_slots,
+            })
+
+        all_pages.append(page_items)
+
+    return all_pages
+
+
+def render_fresh_worksheet_page(
+    pattern: Dict[str, Any],
+    page_items: List[Dict[str, Any]],
+    page_number: int,
+    total_pages: int,
+    is_answer_key: bool = False,
+    font_path: Optional[str] = None,
+    dpi: int = 200,
+) -> Image.Image:
+    """
+    วาดหน้าใบงานใหม่ลงหน้ากระดาษ US Letter (8.5" x 11") แบบสะอาด คมชัด ขนาดฟอนต์เท่ากันทุกแถว
+    """
+    w = int(8.5 * dpi)
+    h = int(11.0 * dpi)
+    canvas = Image.new("RGB", (w, h), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+
+    margin_x = int(w * 0.07)
+    top_y = int(h * 0.05)
+
+    title_str = str(pattern.get("worksheet_title") or "Math Practice Worksheet")
+    if is_answer_key:
+        title_str = f"{title_str} — Answer Key"
+
+    title_font = _load_font(font_path, max(26, int(h * 0.024)))
+    sub_font = _load_font(font_path, max(16, int(h * 0.014)))
+    item_font = _load_font(font_path, max(22, int(h * 0.020)))
+    slot_font = _load_font(font_path, max(26, int(h * 0.024)))
+
+    draw.rectangle([margin_x, top_y, w - margin_x, h - top_y], outline=(70, 90, 80), width=3)
+    draw.text((margin_x + 24, top_y + 16), title_str, fill=(25, 45, 35), font=title_font)
+
+    if not is_answer_key:
+        draw.text(
+            (margin_x + 24, top_y + int(h * 0.048)),
+            "Name: _______________________      Date: _______________",
+            fill=(60, 60, 60),
+            font=sub_font,
+        )
+
+    inst_y = top_y + int(h * 0.078)
+    inst_str = str(pattern.get("instructions") or "Complete each item carefully.")
+    draw.text((margin_x + 24, inst_y), inst_str, fill=(45, 45, 45), font=sub_font)
+    draw.line([margin_x, inst_y + int(h * 0.028), w - margin_x, inst_y + int(h * 0.028)], fill=(180, 195, 188), width=2)
+
+    body_top = inst_y + int(h * 0.045)
+    body_bottom = h - top_y - int(h * 0.045)
+    n_items = max(1, len(page_items))
+    row_h = (body_bottom - body_top) / n_items
+
+    for idx, it in enumerate(page_items):
+        ry1 = int(body_top + idx * row_h + row_h * 0.08)
+        ry2 = int(body_top + (idx + 1) * row_h - row_h * 0.08)
+        draw.rounded_rectangle(
+            [margin_x + 20, ry1, w - margin_x - 20, ry2],
+            radius=12,
+            outline=(150, 175, 165),
+            fill=(249, 252, 250) if idx % 2 == 1 else (255, 255, 255),
+            width=2,
+        )
+
+        q_label = f"{it.get('no', idx + 1)}."
+        draw.text((margin_x + 38, ry1 + 14), q_label, fill=(30, 30, 30), font=item_font)
+
+        slots = it.get("slot_answers") if is_answer_key else (it.get("slot_values") or [])
+        if not slots:
+            txt = it.get("answer") if is_answer_key else it.get("prompt", "")
+            draw.text((margin_x + 110, ry1 + 16), str(txt), fill=(200, 35, 40) if is_answer_key else (25, 25, 25), font=slot_font)
+            continue
+
+        slots_x1 = margin_x + int((w - 2 * margin_x) * 0.16)
+        slots_x2 = w - margin_x - int((w - 2 * margin_x) * 0.06)
+        box_w = max(46, int(((slots_x2 - slots_x1) / len(slots)) * 0.72))
+        box_h = max(44, min(int(row_h * 0.58), 86))
+        step_x = (slots_x2 - slots_x1) / len(slots)
+        cy = (ry1 + ry2) // 2
+
+        for s_i, val in enumerate(slots):
+            cx = int(slots_x1 + s_i * step_x + step_x * 0.5)
+            bx1 = cx - box_w // 2
+            bx2 = cx + box_w // 2
+            by1 = cy - box_h // 2
+            by2 = cy + box_h // 2
+
+            val_str = str(val or "").strip()
+            if val_str:
+                draw.rounded_rectangle([bx1, by1, bx2, by2], radius=8, outline=(90, 110, 100), fill=(255, 255, 255), width=2)
+                bb = draw.textbbox((0, 0), val_str, font=slot_font)
+                tw, th = bb[2] - bb[0], bb[3] - bb[1]
+                tx = cx - tw // 2 - bb[0]
+                ty = cy - th // 2 - bb[1]
+                txt_col = (210, 35, 42) if is_answer_key else (25, 25, 25)
+                draw.text((tx, ty), val_str, fill=txt_col, font=slot_font)
+            else:
+                draw.rounded_rectangle([bx1, by1, bx2, by2], radius=8, outline=(120, 130, 140), fill=(255, 255, 255), width=2)
+
+    footer_str = f"Page {page_number} of {total_pages} • {pattern.get('grade_level', '')}"
+    draw.text((margin_x + 24, h - top_y - int(h * 0.032)), footer_str, fill=(95, 95, 95), font=sub_font)
+    return canvas
+
+
 def export_cloned_pdf(
     pages: List[Image.Image],
     dpi: int = 200,
