@@ -46,7 +46,7 @@ def _fit_text_font(
     font_path: Optional[str] = None,
     min_size: int = 22,
     max_size: int = 120,
-    font_scale: float = 1.0,
+    font_scale: float = 1.15,
 ) -> ImageFont.FreeTypeFont:
     """คำนวณขนาดฟอนต์ให้ใหญ่และชัดเจนพอดีกับกรอบสล็อต"""
     scale = max(0.5, float(font_scale))
@@ -61,7 +61,6 @@ def _fit_text_font(
         if tw <= target_w and th <= target_h:
             return font
     return _load_font(font_path, min_size)
-
 
 
 def _norm_to_px(
@@ -310,6 +309,7 @@ def render_page_no_ai(
     slot_images: Optional[List[Image.Image]] = None,
     offset_x: int = 0,
     offset_y: int = 0,
+    font_scale: float = 1.15,
 ) -> Image.Image:
     """เรนเดอร์หน้าใบงานด้วยโหมดกำหนดสล็อตแบบไม่ใช้ AI พร้อมรองรับ offset แกน X/Y"""
     per_item = len(layout_data.get("items", []))
@@ -328,6 +328,7 @@ def render_page_no_ai(
         font_path=font_path,
         slot_images=slot_images,
         slot_offsets=offsets,
+        font_scale=font_scale,
     )
 
 
@@ -616,6 +617,7 @@ def render_cloned_page(
     page_label: Optional[str] = None,
     slot_images: Optional[List[Image.Image]] = None,
     slot_offsets: Optional[Dict[str, Tuple[int, int]]] = None,
+    font_scale: float = 1.15,
 ) -> Image.Image:
     """
     วาดตัวเลขใหม่ลงกึ่งกลางแต่ละ slot ด้วยขนาดที่สมสัดส่วนกับหน้ากระดาษ
@@ -627,7 +629,7 @@ def render_cloned_page(
     items = layout_data.get("items", [])
     offsets = slot_offsets or {}
 
-        slot_max_font = max(48, int(img_h * 0.036))
+    slot_max_font = max(48, int(img_h * 0.036))
     slot_min_font = max(22, int(img_h * 0.016))
     box_max_font = max(56, int(img_h * 0.042))
 
@@ -694,6 +696,7 @@ def render_cloned_page(
                         font_path=font_path,
                         min_size=slot_min_font,
                         max_size=slot_max_font,
+                        font_scale=font_scale,
                     )
                     bbox = draw.textbbox((0, 0), draw_str, font=font)
                     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
@@ -715,6 +718,7 @@ def render_cloned_page(
                     font_path=font_path,
                     min_size=slot_min_font,
                     max_size=box_max_font,
+                    font_scale=font_scale,
                 )
                 bbox = draw.textbbox((0, 0), p_text, font=font)
                 tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
@@ -735,6 +739,7 @@ def render_cloned_page(
                         font_path=font_path,
                         min_size=slot_min_font,
                         max_size=box_max_font,
+                        font_scale=font_scale,
                     )
                     abbox = draw.textbbox((0, 0), a_text, font=afont)
                     atw, ath = abbox[2] - abbox[0], abbox[3] - abbox[1]
