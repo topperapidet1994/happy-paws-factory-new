@@ -1,3 +1,4 @@
+from collections import deque
 import io
 import json
 import os
@@ -36,6 +37,31 @@ def _load_font(font_path: Optional[str], size: int) -> ImageFont.FreeTypeFont:
             except Exception:
                 pass
     return ImageFont.load_default()
+
+
+def fit_font_to_target_height(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    target_height_px: int,
+    max_width_px: int,
+    font_path: Optional[str] = None,
+) -> ImageFont.FreeTypeFont:
+    """ปรับขนาดฟอนต์ให้สูงเท่ากับตัวเลขต้นฉบับในภาพจริง (target_height_px) และไม่ล้นความกว้างช่อง"""
+    desired_h = max(10, int(target_height_px))
+    best_font = _load_font(font_path, desired_h)
+    probe = _load_font(font_path, 40)
+    pb = draw.textbbox((0, 0), text or "0", font=probe)
+    probe_h = max(1, pb[3] - pb[1])
+    est_size = max(10, min(180, int(round(40.0 * (desired_h / probe_h)))))
+
+    for sz in range(est_size + 4, 9, -1):
+        f = _load_font(font_path, sz)
+        bb = draw.textbbox((0, 0), text or "0", font=f)
+        th = bb[3] - bb[1]
+        tw = bb[2] - bb[0]
+        if th <= int(desired_h * 1.06) and tw <= max(12, max_width_px):
+            return f
+    return best_font
 
 
 def _fit_text_font(
@@ -125,8 +151,191 @@ def _call_gemini_with_fallback(
 
 
 # ---------------------------------------------------------
-# 2. โหมดไม่ใช้ AI: สร้างกรอบสล็อตจากตารางและสุ่มโจทย์ใหม่
+# 2. โหมดไม่ใช้ AI: สแกนกรอบสล็อตจริง + สร้างกรอบตาราง + สุ่มโจทย์ใหม่
 # ---------------------------------------------------------
+def scan_worksheet_slots_exact(
+    image: Image.Image,
+    expected_rows: int = 4,
+    expected_slots_per_row: int = 5,
+    blank_indices: Optional[List[int]] = None,
+) -> Dict[str, Any]:
+    """
+    สแกนภาพใบงานจริงเพื่อหาตำแหน่งแถวโจทย์, ไอคอนด้านซ้าย, แต่ละช่อง (1..N)
+    และวัดความสูงตัวเลขต้นฉบับ (median_digit_height_px) เพื่อให้ขนาดตัวเลขใหม่เท่าต้นฉบับ
+    """
+    rgb = image.convert("RGB")
+    img_w, img_h = rgb.size
+    arr = np.array(rgb, dtype=np.uint8)
+
+    lum = arr.mean(axis=2)
+    bg_lum = float(np.percentile(lum, 90))
+    dark_mask = lum < (bg_lum - 28.0)
+
+    mx = max(2, int(img_w * 0.025))
+    my = max(2, int(img_h * 0.025))
+    inner_mask = np.zeros_like(dark_mask, dtype=bool)
+    inner_mask[my : img_h - my, mx : img_w - mx] = dark_mask[my : img_h - my, mx : img_w - mx]
+
+    h_run_max = int(img_w * 0.75)
+    clean_mask = inner_mask.copy()
+    for y in range(my, img_h - my):
+        if clean_mask[y].sum() > h_run_max:
+            clean_mask[y, :] = False
+
+    row_counts = clean_mask.sum(axis=1).astype(np.float32)
+    body_start = int(img_h * 0.18)
+    body_end = int(img_h * 0.96)
+
+    band_h = (body_end - body_start) / max(1, expected_rows)
+    row_ranges: List[Tuple[int, int]] = []
+    for r in range(expected_rows):
+        y_a = int(body_start + r * band_h)
+        y_b = int(body_start + (r + 1) * band_h)
+        pad_search = max(4, int(band_h * 0.12))
+        top_slice = row_counts[max(body_start, y_a - pad_search) : min(body_end, y_a + pad_search)]
+        if len(top_slice) > 0:
+            y_a = max(body_start, y_a - pad_search) + int(np.argmin(top_slice))
+        bot_slice = row_counts[max(body_start, y_b - pad_search) : min(body_end, y_b + pad_search)]
+        if len(bot_slice) > 0:
+            y_b = max(body_start, y_b - pad_search) + int(np.argmin(bot_slice))
+        if y_b <= y_a + 10:
+            y_a = int(body_start + r * band_h + band_h * 0.06)
+            y_b = int(body_start + (r + 1) * band_h - band_h * 0.06)
+        row_ranges.append((y_a, y_b))
+
+    blanks = set(blank_indices or [3, 5])
+    detected_digit_heights: List[int] = []
+    items: List[Dict[str, Any]] = []
+
+    for r_idx, (ry1, ry2) in enumerate(row_ranges, start=1):
+        sub = clean_mask[ry1:ry2, mx : img_w - mx]
+        sh, sw = sub.shape
+        if sh <= 4 or sw <= 4:
+            continue
+
+        visited = np.zeros_like(sub, dtype=bool)
+        comps: List[Tuple[int, int, int, int]] = []
+
+        for y in range(sh):
+            xs = np.where(sub[y] & (~visited[y]))[0]
+            for x in xs:
+                if visited[y, x]:
+                    continue
+                q = deque([(y, x)])
+                visited[y, x] = True
+                min_x = max_x = x
+                min_y = max_y = y
+                area = 0
+                while q:
+                    cy, cx = q.popleft()
+                    area += 1
+                    if cx < min_x:
+                        min_x = cx
+                    if cx > max_x:
+                        max_x = cx
+                    if cy < min_y:
+                        min_y = cy
+                    if cy > max_y:
+                        max_y = cy
+                    for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                        if 0 <= ny < sh and 0 <= nx < sw and not visited[ny, nx] and sub[ny, nx]:
+                            visited[ny, nx] = True
+                            q.append((ny, nx))
+
+                bw = max_x - min_x + 1
+                bh = max_y - min_y + 1
+                if area >= 6 and bw < sw * 0.55 and bh < sh * 0.85:
+                    comps.append((mx + min_x, ry1 + min_y, mx + max_x + 1, ry1 + max_y + 1))
+
+        slots_zone_x1 = mx + int((img_w - 2 * mx) * 0.25)
+        slots_zone_x2 = img_w - mx - int((img_w - 2 * mx) * 0.04)
+
+        row_digit_boxes: List[Tuple[int, int, int, int]] = []
+        for x1, y1, x2, y2 in comps:
+            cx = (x1 + x2) / 2.0
+            bh = y2 - y1
+            bw = x2 - x1
+            if slots_zone_x1 <= cx <= slots_zone_x2 and 8 <= bh <= int((ry2 - ry1) * 0.65) and bw <= int((ry2 - ry1) * 0.85):
+                row_digit_boxes.append((x1, y1, x2, y2))
+                detected_digit_heights.append(bh)
+
+        zone_w = max(40, slots_zone_x2 - slots_zone_x1)
+        col_w = zone_w / max(1, expected_slots_per_row)
+
+        if row_digit_boxes:
+            med_cy = float(np.median([(b[1] + b[3]) / 2.0 for b in row_digit_boxes]))
+            med_h = float(np.median([(b[3] - b[1]) for b in row_digit_boxes]))
+            slot_half_h = max(10.0, med_h * 0.72)
+            sy1 = max(ry1, med_cy - slot_half_h)
+            sy2 = min(ry2, med_cy + slot_half_h)
+        else:
+            sy1 = ry1 + (ry2 - ry1) * 0.30
+            sy2 = ry1 + (ry2 - ry1) * 0.65
+
+        slots: List[Dict[str, Any]] = []
+        for c in range(expected_slots_per_row):
+            slot_no = c + 1
+            sx1 = slots_zone_x1 + c * col_w + col_w * 0.14
+            sx2 = slots_zone_x1 + (c + 1) * col_w - col_w * 0.14
+
+            in_col = [
+                b for b in row_digit_boxes
+                if (slots_zone_x1 + c * col_w) <= ((b[0] + b[2]) / 2.0) < (slots_zone_x1 + (c + 1) * col_w)
+            ]
+            if in_col:
+                main_b = max(in_col, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+                mcx = (main_b[0] + main_b[2]) / 2.0
+                mcy = (main_b[1] + main_b[3]) / 2.0
+                half_w = max((main_b[2] - main_b[0]) * 0.65, col_w * 0.32)
+                half_h = max((main_b[3] - main_b[1]) * 0.65, (sy2 - sy1) * 0.5)
+                sx1 = max(slots_zone_x1, mcx - half_w)
+                sx2 = min(slots_zone_x2, mcx + half_w)
+                cur_sy1 = max(ry1, mcy - half_h)
+                cur_sy2 = min(ry2, mcy + half_h)
+            else:
+                cur_sy1, cur_sy2 = sy1, sy2
+
+            slots.append({
+                "slot_index": slot_no,
+                "is_blank": slot_no in blanks,
+                "value": "",
+                "box": [
+                    round((cur_sy1 / img_h) * 1000.0, 1),
+                    round((sx1 / img_w) * 1000.0, 1),
+                    round((cur_sy2 / img_h) * 1000.0, 1),
+                    round((sx2 / img_w) * 1000.0, 1),
+                ],
+            })
+
+        img_box = [
+            round(((ry1 + (ry2 - ry1) * 0.25) / img_h) * 1000.0, 1),
+            round(((mx + (img_w - 2 * mx) * 0.05) / img_w) * 1000.0, 1),
+            round(((ry1 + (ry2 - ry1) * 0.75) / img_h) * 1000.0, 1),
+            round(((mx + (img_w - 2 * mx) * 0.16) / img_w) * 1000.0, 1),
+        ]
+
+        items.append({
+            "id": r_idx,
+            "problem_box": [
+                round((ry1 / img_h) * 1000.0, 1),
+                round((slots_zone_x1 / img_w) * 1000.0, 1),
+                round((ry2 / img_h) * 1000.0, 1),
+                round((slots_zone_x2 / img_w) * 1000.0, 1),
+            ],
+            "image_box": img_box,
+            "slots": slots,
+        })
+
+    median_digit_h = int(np.median(detected_digit_heights)) if detected_digit_heights else max(16, int(img_h * 0.02))
+
+    return {
+        "mode": "exact_pixel_scan",
+        "worksheet_type": f"{expected_slots_per_row}-slot exact scanned grid",
+        "target_digit_height_px": median_digit_h,
+        "items": items,
+    }
+
+
 def build_grid_slot_layout(
     rows: int = 4,
     cols_per_row: int = 5,
@@ -620,7 +829,7 @@ def render_cloned_page(
     font_scale: float = 1.15,
 ) -> Image.Image:
     """
-    วาดตัวเลขใหม่ลงกึ่งกลางแต่ละ slot ด้วยขนาดที่สมสัดส่วนกับหน้ากระดาษ
+    วาดตัวเลขใหม่ลงกึ่งกลางแต่ละ slot โดยใช้ขนาดให้ใกล้เคียงความสูงตัวเลขต้นฉบับ
     และเรียงสล็อตตามแนวนอนเพื่อให้ตำแหน่งตรงกับแถวเดิม
     """
     img = clean_template.copy().convert("RGB")
@@ -628,9 +837,10 @@ def render_cloned_page(
     img_w, img_h = img.size
     items = layout_data.get("items", [])
     offsets = slot_offsets or {}
+    scanned_digit_h = layout_data.get("target_digit_height_px")
 
     slot_max_font = max(48, int(img_h * 0.036))
-    slot_min_font = max(22, int(img_h * 0.016))
+    slot_min_font = max(18, int(img_h * 0.014))
     box_max_font = max(56, int(img_h * 0.042))
 
     for idx, item in enumerate(items):
@@ -688,16 +898,25 @@ def render_cloned_page(
                     fill_rgb = answer_color
 
                 if draw_str:
-                    font = _fit_text_font(
-                        draw,
-                        draw_str,
-                        bw,
-                        bh,
-                        font_path=font_path,
-                        min_size=slot_min_font,
-                        max_size=slot_max_font,
-                        font_scale=font_scale,
-                    )
+                    if scanned_digit_h:
+                        font = fit_font_to_target_height(
+                            draw=draw,
+                            text=draw_str,
+                            target_height_px=int(round(float(scanned_digit_h) * font_scale)),
+                            max_width_px=max(16, int(bw * 1.1)),
+                            font_path=font_path,
+                        )
+                    else:
+                        font = _fit_text_font(
+                            draw,
+                            draw_str,
+                            bw,
+                            bh,
+                            font_path=font_path,
+                            min_size=slot_min_font,
+                            max_size=slot_max_font,
+                            font_scale=font_scale,
+                        )
                     bbox = draw.textbbox((0, 0), draw_str, font=font)
                     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
                     tx = x1 + (bw - tw) // 2 - bbox[0]
