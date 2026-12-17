@@ -3052,7 +3052,7 @@ if selected_section == section_labels[0]:
                 st.session_state.pop("std_art_cache_key", None)
                 st.rerun()
         with b_ai2:
-                   if st.button("✨ เจนพื้นหลังปกด้วย Gemini Image (ของจริง)", use_container_width=True, key="gen_real_gemini_img_cover_btn"):
+                     if st.button("✨ เจนพื้นหลังปกด้วย Gemini Image (ของจริง)", use_container_width=True, key="gen_real_gemini_img_cover_btn"):
             conn_now = st.session_state["gemini_conn_state"]
             sample_imgs = []
             for _, pb in (preview_pngs or [])[:2]:
