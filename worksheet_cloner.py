@@ -70,25 +70,23 @@ def _norm_to_px(box_2d: Any, img_w: int, img_h: int) -> Optional[Tuple[int, int,
         return None
     return x1, y1, x2, y2
 
-
 def _candidate_gemini_models(preferred_model: Optional[str] = None) -> List[str]:
+    """สร้างรายชื่อโมเดลสำรอง โดยตัดชื่อรุ่น preview ที่ 404 และรุ่นเก่าออก"""
     models: List[str] = []
     for m in [
         preferred_model,
         "gemini-3.5-flash-lite",
-        "gemini-3-flash-preview",
-        "gemini-3.1-flash-lite-preview",
+        "gemini-3.5-flash",
     ]:
         if m and str(m).strip():
             cleaned = str(m).strip().removeprefix("models/")
-            if "2.5" in cleaned:
+            if "preview" in cleaned or any(old in cleaned for old in ("2.5", "1.5", "3.1")):
                 continue
             if cleaned not in models:
                 models.append(cleaned)
     if not models:
         models.append("gemini-3.5-flash-lite")
     return models
-
 
 # ---------------------------------------------------------
 # 2. วิเคราะห์โครงสร้างใบงานแบบกำหนดกรอบสล็อต (Number/Text Slots + Image Slot)
