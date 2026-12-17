@@ -1,6 +1,5 @@
 import io
 import json
-import math
 import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -12,7 +11,7 @@ from google.genai import types
 
 
 # ---------------------------------------------------------
-# 1. Helper: โหลดฟอนต์ให้รองรับทั้ง Linux / Streamlit Cloud / Windows
+# 1. Helper: โหลดฟอนต์และคำนวณขนาดให้พอดีกับกรอบสล็อต
 # ---------------------------------------------------------
 def _load_font(font_path: Optional[str], size: int) -> ImageFont.FreeTypeFont:
     candidates = []
@@ -41,12 +40,11 @@ def _fit_text_font(
     box_w: int,
     box_h: int,
     font_path: Optional[str] = None,
-    min_size: int = 12,
-    max_size: int = 72,
+    min_size: int = 10,
+    max_size: int = 64,
 ) -> ImageFont.FreeTypeFont:
-    """คำนวณขนาดฟอนต์ที่ใหญ่ที่สุดที่ยังพอดีกับกล่องพิกัด"""
-    target_w = max(10, int(box_w * 0.90))
-    target_h = max(10, int(box_h * 0.85))
+    target_w = max(8, int(box_w * 0.88))
+    target_h = max(8, int(box_h * 0.82))
     for size in range(min(max_size, target_h), min_size - 1, -2):
         font = _load_font(font_path, size)
         bbox = draw.textbbox((0, 0), text, font=font)
@@ -57,18 +55,23 @@ def _fit_text_font(
     return _load_font(font_path, min_size)
 
 
-def _norm_to_px(box_2d: List[int], img_w: int, img_h: int) -> Tuple[int, int, int, int]:
-    """แปลงพิกัด [ymin, xmin, ymax, xmax] (0-1000) เป็นพิกัด pixel (x1, y1, x2, y2)"""
-    ymin, xmin, ymax, xmax = box_2d
-    x1 = max(0, int((xmin / 1000.0) * img_w))
-    y1 = max(0, int((ymin / 1000.0) * img_h))
-    x2 = min(img_w, int((xmax / 1000.0) * img_w))
-    y2 = min(img_h, int((ymax / 1000.0) * img_h))
+def _norm_to_px(box_2d: Any, img_w: int, img_h: int) -> Optional[Tuple[int, int, int, int]]:
+    if not isinstance(box_2d, (list, tuple)) or len(box_2d) != 4:
+        return None
+    try:
+        ymin, xmin, ymax, xmax = [float(v) for v in box_2d]
+    except (TypeError, ValueError):
+        return None
+    x1 = max(0, min(img_w, int((xmin / 1000.0) * img_w)))
+    y1 = max(0, min(img_h, int((ymin / 1000.0) * img_h)))
+    x2 = max(0, min(img_w, int((xmax / 1000.0) * img_w)))
+    y2 = max(0, min(img_h, int((ymax / 1000.0) * img_h)))
+    if x2 <= x1 or y2 <= y1:
+        return None
     return x1, y1, x2, y2
 
 
 def _candidate_gemini_models(preferred_model: Optional[str] = None) -> List[str]:
-    """สร้างรายชื่อโมเดลสำรองตามลำดับ เพื่อลดโอกาสเจอ ClientError จากชื่อโมเดล"""
     models: List[str] = []
     for m in [
         preferred_model,
@@ -88,48 +91,54 @@ def _candidate_gemini_models(preferred_model: Optional[str] = None) -> List[str]
 
 
 # ---------------------------------------------------------
-# 2. วิเคราะห์ภาพใบงานต้นฉบับด้วย Gemini Vision
+# 2. วิเคราะห์โครงสร้างใบงานแบบกำหนดกรอบสล็อต (Number/Text Slots + Image Slot)
 # ---------------------------------------------------------
 def analyze_worksheet_layout(
     image: Image.Image,
     api_key: str,
     model_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    ส่งภาพใบงานต้นฉบับให้ Gemini Vision สกัดพิกัดของโจทย์แต่ละข้อ
-    คืนค่าเป็น dict ที่มี summary และรายการ items พร้อม problem_box และ answer_box
-    """
     if not api_key or not str(api_key).strip():
         raise ValueError("ไม่พบ Gemini API Key กรุณากรอก API Key ในแถบด้านซ้ายก่อนใช้งาน")
 
     client = genai.Client(api_key=str(api_key).strip())
 
     prompt = """
-Analyze this printable worksheet image carefully.
-Identify every individual math/language problem (equation, word problem, or fill-in-the-blank prompt) on the page that should be replaced with a new problem while keeping the decorations, borders, header, and layout intact.
+Analyze this printable worksheet image carefully in slot-based mode.
+For each problem row/card on the worksheet, identify:
+1. Every individual number/text/blank slot along the problem in order (`slots`), with its exact normalized box `[ymin, xmin, ymax, xmax]`.
+2. Any decorative or illustrative icon/clipart box (`image_box`) belonging to that problem row if present.
 
 Return STRICT JSON with this exact schema:
 {
-  "worksheet_type": "e.g., 2-digit addition, vertical subtraction, multiplication, missing number",
-  "grade_level": "e.g., Kindergarten, Grade 1, Grade 2",
-  "difficulty_notes": "brief description of number ranges and format, e.g., 10-99 without regrouping",
+  "worksheet_type": "e.g., 5-number sequence fill 2 missing, addition, missing number",
+  "grade_level": "e.g., Kindergarten, Grade 1",
+  "difficulty_notes": "pattern, number range, and blank pattern",
   "items": [
     {
       "id": 1,
-      "original_prompt": "exact text/equation shown, e.g., 12 + 5 =",
-      "original_answer": "correct answer as string, e.g., 17",
+      "original_prompt": "full sequence or equation shown",
+      "original_answer": "missing values or answer",
       "problem_box": [ymin, xmin, ymax, xmax],
       "answer_box": [ymin, xmin, ymax, xmax],
-      "text_align": "center"
+      "image_box": [ymin, xmin, ymax, xmax],
+      "slots": [
+        {
+          "slot_index": 1,
+          "is_blank": true,
+          "value": "",
+          "box": [ymin, xmin, ymax, xmax]
+        }
+      ]
     }
   ]
 }
 
-Rules for boxes:
-- Coordinates MUST be normalized integers from 0 to 1000: [ymin, xmin, ymax, xmax].
-- `problem_box` must tightly cover ONLY the replaceable problem text/numbers (do NOT cover decorative borders, clipart, or problem numbers like '1)' if avoidable).
-- `answer_box` must cover the blank space or box where the student writes the answer. If there is no separate blank box, place it immediately to the right of or below `problem_box`.
-- Do NOT include the page title, Name/Date header, or instructions in `items`.
+Rules:
+- All coordinates MUST be normalized integers from 0 to 1000: [ymin, xmin, ymax, xmax].
+- `slots` must cover each individual number/blank position tightly so new numbers sit centered in their exact slot.
+- Set `image_box` to null if the item has no separate icon/illustration box.
+- Do NOT include page title, Name/Date header, or top instructions in `items`.
 """
 
     response = None
@@ -171,17 +180,14 @@ Rules for boxes:
 
 
 # ---------------------------------------------------------
-# 3. ลบโจทย์เก่าออกจากภาพ (Median Border Color Sampling)
+# 3. ลบเฉพาะตัวเลข/รูปภาพในสล็อตให้เนียนกับพื้นหลังเดิม
 # ---------------------------------------------------------
-def erase_region(
+def erase_region_smooth(
     img_arr: np.ndarray,
     box_px: Tuple[int, int, int, int],
-    pad: int = 2,
+    pad: int = 1,
+    erase_all_inside: bool = False,
 ) -> None:
-    """
-    ลบข้อความ/ตัวเลขในกล่องพิกัดโดยใช้สีมัธยฐาน (median) ของขอบรอบๆ กล่อง
-    วิธีนี้ไม่ทำให้สีพื้นหลังเพี้ยนแม้จะเป็นกระดาษสีครีมหรือสีพาสเทล
-    """
     h, w = img_arr.shape[:2]
     x1, y1, x2, y2 = box_px
     x1 = max(0, x1 - pad)
@@ -192,47 +198,75 @@ def erase_region(
     if x2 <= x1 or y2 <= y1:
         return
 
-    border_pixels = []
-    if y1 > 2:
-        border_pixels.append(img_arr[max(0, y1 - 3):y1, x1:x2].reshape(-1, 3))
-    if y2 < h - 2:
-        border_pixels.append(img_arr[y2:min(h, y2 + 3), x1:x2].reshape(-1, 3))
-    if x1 > 2:
-        border_pixels.append(img_arr[y1:y2, max(0, x1 - 3):x1].reshape(-1, 3))
-    if x2 < w - 2:
-        border_pixels.append(img_arr[y1:y2, x2:min(w, x2 + 3)].reshape(-1, 3))
+    ring_samples = []
+    ring_pad = 4
+    if y1 > ring_pad:
+        ring_samples.append(img_arr[max(0, y1 - ring_pad):y1, max(0, x1 - ring_pad):min(w, x2 + ring_pad)].reshape(-1, 3))
+    if y2 + ring_pad < h:
+        ring_samples.append(img_arr[y2:min(h, y2 + ring_pad), max(0, x1 - ring_pad):min(w, x2 + ring_pad)].reshape(-1, 3))
+    if x1 > ring_pad:
+        ring_samples.append(img_arr[y1:y2, max(0, x1 - ring_pad):x1].reshape(-1, 3))
+    if x2 + ring_pad < w:
+        ring_samples.append(img_arr[y1:y2, x2:min(w, x2 + ring_pad)].reshape(-1, 3))
 
-    if border_pixels:
-        sample = np.vstack(border_pixels)
-        brightness = sample.mean(axis=1)
-        bright_mask = brightness >= np.percentile(brightness, 60)
-        fill_color = np.median(sample[bright_mask], axis=0).astype(np.uint8)
+    if ring_samples:
+        samples = np.vstack(ring_samples).astype(np.float32)
+        lum = samples.mean(axis=1)
+        bright = samples[lum >= np.percentile(lum, 65)]
+        if len(bright) > 0:
+            fill_rgb = np.median(bright, axis=0).astype(np.uint8)
+        else:
+            fill_rgb = np.median(samples, axis=0).astype(np.uint8)
     else:
-        fill_color = np.array([255, 255, 255], dtype=np.uint8)
+        fill_rgb = np.array([255, 255, 255], dtype=np.uint8)
 
-    img_arr[y1:y2, x1:x2] = fill_color
+    if erase_all_inside:
+        img_arr[y1:y2, x1:x2] = fill_rgb
+        return
+
+    region = img_arr[y1:y2, x1:x2].astype(np.float32)
+    bg_lum = float(fill_rgb.mean())
+    reg_lum = region.mean(axis=2)
+    mask = reg_lum < (bg_lum - 12.0)
+    if np.any(mask):
+        region[mask] = fill_rgb.astype(np.float32)
+        img_arr[y1:y2, x1:x2] = np.clip(region, 0, 255).astype(np.uint8)
+    else:
+        img_arr[y1:y2, x1:x2] = fill_rgb
 
 
 def create_clean_template(
     original_image: Image.Image,
     layout_data: Dict[str, Any],
-    pad: int = 2,
+    pad: int = 1,
+    erase_image_slots: bool = False,
 ) -> Image.Image:
-    """สร้างภาพแม่แบบที่ลบโจทย์เก่าออกหมดแล้ว เหลือแค่กรอบและตกแต่งเดิม"""
     rgb = original_image.convert("RGB")
     img_w, img_h = rgb.size
     arr = np.array(rgb, dtype=np.uint8)
 
     for item in layout_data.get("items", []):
-        p_box = item.get("problem_box")
-        if p_box and len(p_box) == 4:
-            erase_region(arr, _norm_to_px(p_box, img_w, img_h), pad=pad)
+        if erase_image_slots:
+            img_px = _norm_to_px(item.get("image_box"), img_w, img_h)
+            if img_px:
+                erase_region_smooth(arr, img_px, pad=pad, erase_all_inside=True)
+
+        slots = item.get("slots") or []
+        if isinstance(slots, list) and len(slots) > 0:
+            for sl in slots:
+                s_px = _norm_to_px(sl.get("box"), img_w, img_h)
+                if s_px and not sl.get("is_blank", False):
+                    erase_region_smooth(arr, s_px, pad=pad, erase_all_inside=False)
+        else:
+            p_px = _norm_to_px(item.get("problem_box"), img_w, img_h)
+            if p_px:
+                erase_region_smooth(arr, p_px, pad=pad, erase_all_inside=False)
 
     return Image.fromarray(arr)
 
 
 # ---------------------------------------------------------
-# 4. เจนชุดโจทย์ใหม่ด้วย Gemini ให้ตรงประเภทและไม่ซ้ำกัน
+# 4. เจนชุดโจทย์ใหม่ตามโครงสร้างสล็อตของแต่ละข้อ
 # ---------------------------------------------------------
 def generate_cloned_problems(
     layout_data: Dict[str, Any],
@@ -240,10 +274,7 @@ def generate_cloned_problems(
     api_key: str,
     custom_instruction: str = "",
     model_name: Optional[str] = None,
-) -> List[List[Dict[str, str]]]:
-    """
-    คืนค่า list ของหน้า -> แต่ละหน้าเป็น list ของ {"prompt": ..., "answer": ...}
-    """
+) -> List[List[Dict[str, Any]]]:
     if not api_key or not str(api_key).strip():
         raise ValueError("ไม่พบ Gemini API Key กรุณากรอก API Key ในแถบด้านซ้ายก่อนใช้งาน")
 
@@ -252,29 +283,42 @@ def generate_cloned_problems(
     if per_page == 0:
         return []
 
-    sample_prompts = [it.get("original_prompt", "") for it in items[:5]]
+    slots_per_item = [len(it.get("slots") or []) for it in items]
+    sample_items = [
+        {
+            "original_prompt": it.get("original_prompt", ""),
+            "original_answer": it.get("original_answer", ""),
+            "slots": it.get("slots", []),
+        }
+        for it in items[:4]
+    ]
     worksheet_type = layout_data.get("worksheet_type", "worksheet problem")
     difficulty = layout_data.get("difficulty_notes", "")
 
     client = genai.Client(api_key=str(api_key).strip())
     prompt = f"""
-Generate {num_pages} NEW unique worksheet pages matching this exact style:
+Generate {num_pages} NEW unique worksheet pages matching this exact slot layout:
 - Type: {worksheet_type}
-- Difficulty / Number range: {difficulty}
-- Example problems from original worksheet: {sample_prompts}
+- Difficulty / Pattern notes: {difficulty}
 - Problems per page: {per_page}
-- Total problems needed: {num_pages * per_page}
+- Slots per item: {slots_per_item}
+- Reference items: {json.dumps(sample_items, ensure_ascii=False)}
 {f"- Extra teacher instruction: {custom_instruction}" if custom_instruction else ""}
 
 Rules:
-1. Match the EXACT formatting style (e.g., if examples are "12 + 5 =", keep it as "A + B =").
-2. Ensure NO duplicate problems within the same page, and maximize variety across all pages.
-3. Double-check every single answer so it is 100% mathematically/factually correct.
+1. For each item on each page, return `slot_values` (list of strings matching slot count; "" for blank slots) and `slot_answers` (list of strings for full answer key).
+2. Also return `prompt` and `answer` summaries for compatibility.
+3. Ensure NO duplicate items within the same page and vary values across pages.
 4. Return STRICT JSON:
 {{
   "pages": [
     [
-      {{"prompt": "14 + 3 =", "answer": "17"}}
+      {{
+        "prompt": "summary text",
+        "answer": "summary answer",
+        "slot_values": ["", "", "5", "6", "7"],
+        "slot_answers": ["3", "4", "5", "6", "7"]
+      }}
     ]
   ]
 }}
@@ -289,7 +333,7 @@ Rules:
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    temperature=0.7,
+                    temperature=0.6,
                 ),
             )
             if response is not None:
@@ -311,71 +355,127 @@ Rules:
         data = json.loads(match.group(0)) if match else {"pages": []}
 
     pages = data.get("pages", [])
-    normalized_pages = []
+    normalized_pages: List[List[Dict[str, Any]]] = []
     for p_idx in range(num_pages):
         src_page = pages[p_idx] if p_idx < len(pages) else (pages[-1] if pages else [])
-        page_items = []
+        page_items: List[Dict[str, Any]] = []
         for i in range(per_page):
-            if i < len(src_page):
-                page_items.append({
-                    "prompt": str(src_page[i].get("prompt", "")),
-                    "answer": str(src_page[i].get("answer", "")),
-                })
-            else:
-                page_items.append({"prompt": "", "answer": ""})
+            src_it = src_page[i] if i < len(src_page) else {}
+            page_items.append({
+                "prompt": str(src_it.get("prompt", "")),
+                "answer": str(src_it.get("answer", "")),
+                "slot_values": [str(x) for x in (src_it.get("slot_values") or [])],
+                "slot_answers": [str(x) for x in (src_it.get("slot_answers") or [])],
+            })
         normalized_pages.append(page_items)
 
     return normalized_pages
 
 
 # ---------------------------------------------------------
-# 5. วาดโจทย์ใหม่ลงพิกัดเดิม + สร้างหน้าเฉลย (Answer Key)
+# 5. วาดตัวเลขใหม่และรูปภาพใหม่ลงตามกรอบสล็อตเดิมเป๊ะๆ
 # ---------------------------------------------------------
 def render_cloned_page(
     clean_template: Image.Image,
     layout_data: Dict[str, Any],
-    page_problems: List[Dict[str, str]],
+    page_problems: List[Dict[str, Any]],
     is_answer_key: bool = False,
     font_path: Optional[str] = None,
-    text_color: Tuple[int, int, int] = (20, 20, 20),
+    text_color: Tuple[int, int, int] = (30, 30, 30),
     answer_color: Tuple[int, int, int] = (210, 35, 42),
     page_label: Optional[str] = None,
+    slot_images: Optional[List[Image.Image]] = None,
+    slot_offsets: Optional[Dict[str, Tuple[int, int]]] = None,
 ) -> Image.Image:
-    """วาดโจทย์ใหม่ทับลงบน clean_template ตามพิกัด problem_box และ answer_box"""
+    """
+    วาดตัวเลขใหม่ลงกึ่งกลางแต่ละ slot และแปะรูปภาพใหม่ลงใน `image_box` (ถ้ามี)
+    สามารถปรับขยับตำแหน่งรายจุดเพิ่มได้ผ่าน `slot_offsets` เช่น {"1:2": (0, -2)}
+    """
     img = clean_template.copy().convert("RGB")
     draw = ImageDraw.Draw(img)
     img_w, img_h = img.size
     items = layout_data.get("items", [])
+    offsets = slot_offsets or {}
 
     for idx, item in enumerate(items):
         if idx >= len(page_problems):
             break
+        item_id = item.get("id", idx + 1)
         prob = page_problems[idx]
-        p_text = prob.get("prompt", "").strip()
-        a_text = prob.get("answer", "").strip()
 
-        p_box = item.get("problem_box")
-        if p_box and len(p_box) == 4 and p_text:
-            x1, y1, x2, y2 = _norm_to_px(p_box, img_w, img_h)
-            bw, bh = x2 - x1, y2 - y1
-            font = _fit_text_font(draw, p_text, bw, bh, font_path=font_path)
-            bbox = draw.textbbox((0, 0), p_text, font=font)
-            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-            tx = x1 + (bw - tw) // 2 - bbox[0]
-            ty = y1 + (bh - th) // 2 - bbox[1]
-            draw.text((tx, ty), p_text, fill=text_color, font=font)
+        # วางรูปภาพใหม่ในกรอบ image_box ของข้อนั้น (หากมีส่งรูปเข้ามา)
+        if slot_images:
+            img_px = _norm_to_px(item.get("image_box"), img_w, img_h)
+            if img_px:
+                ix1, iy1, ix2, iy2 = img_px
+                ibw, ibh = max(8, ix2 - ix1), max(8, iy2 - iy1)
+                raw_clip = slot_images[idx % len(slot_images)].convert("RGBA")
+                raw_clip.thumbnail((int(ibw * 0.9), int(ibh * 0.9)), Image.Resampling.LANCZOS)
+                paste_x = ix1 + (ibw - raw_clip.width) // 2
+                paste_y = iy1 + (ibh - raw_clip.height) // 2
+                img.paste(raw_clip, (paste_x, paste_y), mask=raw_clip)
 
-        if is_answer_key and a_text:
-            a_box = item.get("answer_box")
-            if a_box and len(a_box) == 4:
-                ax1, ay1, ax2, ay2 = _norm_to_px(a_box, img_w, img_h)
-                abw, abh = ax2 - ax1, ay2 - ay1
-                afont = _fit_text_font(draw, a_text, abw, abh, font_path=font_path)
-                abbox = draw.textbbox((0, 0), a_text, font=afont)
-                atw, ath = abbox[2] - abbox[0], abbox[3] - abbox[1]
-                atx = ax1 + (abw - atw) // 2 - abbox[0]
-                aty = ay1 + (abh - ath) // 2 - abbox[1]
-                draw.text((atx, aty), a_text, fill=answer_color, font=afont)
+        slots = item.get("slots") or []
+        slot_vals = prob.get("slot_values") or []
+        slot_ans = prob.get("slot_answers") or []
+
+        if slots:
+            for s_i, sl in enumerate(slots):
+                s_px = _norm_to_px(sl.get("box"), img_w, img_h)
+                if not s_px:
+                    continue
+                x1, y1, x2, y2 = s_px
+                slot_no = sl.get("slot_index", s_i + 1)
+                dx, dy = offsets.get(f"{item_id}:{slot_no}", (0, 0))
+                x1 += dx
+                x2 += dx
+                y1 += dy
+                y2 += dy
+
+                bw, bh = max(8, x2 - x1), max(8, y2 - y1)
+                is_blank = bool(sl.get("is_blank", False))
+                val_str = slot_vals[s_i].strip() if s_i < len(slot_vals) else ""
+                ans_str = slot_ans[s_i].strip() if s_i < len(slot_ans) else ""
+
+                if not is_blank and val_str:
+                    font = _fit_text_font(draw, val_str, bw, bh, font_path=font_path, max_size=36)
+                    bbox = draw.textbbox((0, 0), val_str, font=font)
+                    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+                    tx = x1 + (bw - tw) // 2 - bbox[0]
+                    ty = y1 + (bh - th) // 2 - bbox[1]
+                    draw.text((tx, ty), val_str, fill=text_color, font=font)
+                elif is_answer_key and ans_str:
+                    font = _fit_text_font(draw, ans_str, bw, bh, font_path=font_path, max_size=36)
+                    bbox = draw.textbbox((0, 0), ans_str, font=font)
+                    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+                    tx = x1 + (bw - tw) // 2 - bbox[0]
+                    ty = y1 + (bh - th) // 2 - bbox[1]
+                    draw.text((tx, ty), ans_str, fill=answer_color, font=font)
+        else:
+            p_text = str(prob.get("prompt", "")).strip()
+            a_text = str(prob.get("answer", "")).strip()
+            p_px = _norm_to_px(item.get("problem_box"), img_w, img_h)
+            if p_px and p_text:
+                x1, y1, x2, y2 = p_px
+                bw, bh = max(8, x2 - x1), max(8, y2 - y1)
+                font = _fit_text_font(draw, p_text, bw, bh, font_path=font_path, max_size=48)
+                bbox = draw.textbbox((0, 0), p_text, font=font)
+                tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+                tx = x1 + (bw - tw) // 2 - bbox[0]
+                ty = y1 + (bh - th) // 2 - bbox[1]
+                draw.text((tx, ty), p_text, fill=text_color, font=font)
+
+            if is_answer_key and a_text:
+                a_px = _norm_to_px(item.get("answer_box"), img_w, img_h)
+                if a_px:
+                    ax1, ay1, ax2, ay2 = a_px
+                    abw, abh = max(8, ax2 - ax1), max(8, ay2 - ay1)
+                    afont = _fit_text_font(draw, a_text, abw, abh, font_path=font_path, max_size=48)
+                    abbox = draw.textbbox((0, 0), a_text, font=afont)
+                    atw, ath = abbox[2] - abbox[0], abbox[3] - abbox[1]
+                    atx = ax1 + (abw - atw) // 2 - abbox[0]
+                    aty = ay1 + (abh - ath) // 2 - abbox[1]
+                    draw.text((atx, aty), a_text, fill=answer_color, font=afont)
 
     if page_label:
         badge_font = _load_font(font_path, max(16, int(img_h * 0.018)))
@@ -396,7 +496,6 @@ def export_cloned_pdf(
     pages: List[Image.Image],
     dpi: int = 200,
 ) -> bytes:
-    """แปลงรายการภาพ PIL เป็นไฟล์ PDF (bytes) ขนาด US Letter (8.5 x 11 นิ้ว)"""
     if not pages:
         return b""
 
