@@ -1296,43 +1296,60 @@ def render_fresh_worksheet_page(
     dpi: int = 200,
 ) -> Image.Image:
     """
-    วาดหน้าใบงานใหม่ลงหน้ากระดาษ US Letter (8.5" x 11") แบบสะอาด คมชัด ขนาดฟอนต์เท่ากันทุกแถว
+    วาดหน้าใบงานใหม่ลงหน้ากระดาษ US Letter (8.5" x 11")
+    กำหนดขนาดหัวข้อ (20) และโจทย์ (18) ชัดเจน จัดหัวข้อให้อยู่กึ่งกลางสมส่วนทุกหน้า
     """
     w = int(8.5 * dpi)
     h = int(11.0 * dpi)
     canvas = Image.new("RGB", (w, h), (255, 255, 255))
     draw = ImageDraw.Draw(canvas)
 
-    margin_x = int(w * 0.07)
-    top_y = int(h * 0.05)
+    margin_x = int(w * 0.065)
+    top_y = int(h * 0.045)
 
-    title_str = str(pattern.get("worksheet_title") or "Math Practice Worksheet")
+    # กำหนดขนาดอ้างอิง หัวข้อ = 20, โจทย์ = 18 และปรับสเกลตาม DPI ให้เด่นอ่านง่าย
+    scale_factor = (dpi / 72.0) * 1.38
+    title_px = max(24, int(round(20 * scale_factor)))
+    problem_px = max(22, int(round(18 * scale_factor)))
+    sub_px = max(16, int(round(13 * scale_factor)))
+
+    title_str = str(pattern.get("worksheet_title") or "Math Practice Worksheet").strip()
     if is_answer_key:
         title_str = f"{title_str} — Answer Key"
 
-    title_font = _load_font(font_path, max(26, int(h * 0.024)))
-    sub_font = _load_font(font_path, max(16, int(h * 0.014)))
-    item_font = _load_font(font_path, max(22, int(h * 0.020)))
-    slot_font = _load_font(font_path, max(26, int(h * 0.024)))
+    title_font = _load_font(font_path, title_px)
+    sub_font = _load_font(font_path, sub_px)
+    item_font = _load_font(font_path, problem_px)
+    slot_font = _load_font(font_path, problem_px)
 
-    draw.rectangle([margin_x, top_y, w - margin_x, h - top_y], outline=(70, 90, 80), width=3)
-    draw.text((margin_x + 24, top_y + 16), title_str, fill=(25, 45, 35), font=title_font)
+    # กรอบนอกและหัวใบงานจัดกึ่งกลาง
+    draw.rounded_rectangle([margin_x, top_y, w - margin_x, h - top_y], radius=24, outline=(95, 130, 115), width=4)
 
+    tb = draw.textbbox((0, 0), title_str, font=title_font)
+    tw, th = tb[2] - tb[0], tb[3] - tb[1]
+    title_x = (w - tw) // 2 - tb[0]
+    title_y = top_y + 24 - tb[1]
+    draw.text((title_x, title_y), title_str, fill=(25, 45, 35), font=title_font)
+
+    cursor_y = title_y + th + 28
     if not is_answer_key:
         draw.text(
-            (margin_x + 24, top_y + int(h * 0.048)),
-            "Name: _______________________      Date: _______________",
-            fill=(60, 60, 60),
+            (margin_x + 32, cursor_y),
+            "Name: ________________________      Date: ______________",
+            fill=(55, 55, 55),
             font=sub_font,
         )
+        cursor_y += sub_px + 20
 
-    inst_y = top_y + int(h * 0.078)
-    inst_str = str(pattern.get("instructions") or "Complete each item carefully.")
-    draw.text((margin_x + 24, inst_y), inst_str, fill=(45, 45, 45), font=sub_font)
-    draw.line([margin_x, inst_y + int(h * 0.028), w - margin_x, inst_y + int(h * 0.028)], fill=(180, 195, 188), width=2)
+    inst_str = str(pattern.get("instructions") or "Complete each item carefully.").strip()
+    draw.text((margin_x + 32, cursor_y), inst_str, fill=(40, 40, 40), font=sub_font)
 
-    body_top = inst_y + int(h * 0.045)
-    body_bottom = h - top_y - int(h * 0.045)
+    div_y = cursor_y + sub_px + 24
+    draw.line([margin_x + 20, div_y, w - margin_x - 20, div_y], fill=(175, 195, 185), width=3)
+
+    # โซนโจทย์แต่ละข้อ
+    body_top = div_y + 24
+    body_bottom = h - top_y - (sub_px + 36)
     n_items = max(1, len(page_items))
     row_h = (body_bottom - body_top) / n_items
 
@@ -1340,27 +1357,37 @@ def render_fresh_worksheet_page(
         ry1 = int(body_top + idx * row_h + row_h * 0.08)
         ry2 = int(body_top + (idx + 1) * row_h - row_h * 0.08)
         draw.rounded_rectangle(
-            [margin_x + 20, ry1, w - margin_x - 20, ry2],
-            radius=12,
-            outline=(150, 175, 165),
-            fill=(249, 252, 250) if idx % 2 == 1 else (255, 255, 255),
-            width=2,
+            [margin_x + 28, ry1, w - margin_x - 28, ry2],
+            radius=16,
+            outline=(140, 165, 155),
+            fill=(248, 252, 250) if idx % 2 == 1 else (255, 255, 255),
+            width=3,
         )
 
         q_label = f"{it.get('no', idx + 1)}."
-        draw.text((margin_x + 38, ry1 + 14), q_label, fill=(30, 30, 30), font=item_font)
+        qb = draw.textbbox((0, 0), q_label, font=item_font)
+        q_cy = (ry1 + ry2) // 2 - (qb[3] - qb[1]) // 2 - qb[1]
+        draw.text((margin_x + 48, q_cy), q_label, fill=(30, 30, 30), font=item_font)
 
         slots = it.get("slot_answers") if is_answer_key else (it.get("slot_values") or [])
         if not slots:
-            txt = it.get("answer") if is_answer_key else it.get("prompt", "")
-            draw.text((margin_x + 110, ry1 + 16), str(txt), fill=(200, 35, 40) if is_answer_key else (25, 25, 25), font=slot_font)
+            txt = str(it.get("answer") if is_answer_key else it.get("prompt", "")).strip()
+            if txt:
+                pb = draw.textbbox((0, 0), txt, font=slot_font)
+                p_cy = (ry1 + ry2) // 2 - (pb[3] - pb[1]) // 2 - pb[1]
+                draw.text(
+                    (margin_x + 120, p_cy),
+                    txt,
+                    fill=(210, 35, 42) if is_answer_key else (25, 25, 25),
+                    font=slot_font,
+                )
             continue
 
-        slots_x1 = margin_x + int((w - 2 * margin_x) * 0.16)
-        slots_x2 = w - margin_x - int((w - 2 * margin_x) * 0.06)
-        box_w = max(46, int(((slots_x2 - slots_x1) / len(slots)) * 0.72))
-        box_h = max(44, min(int(row_h * 0.58), 86))
+        slots_x1 = margin_x + int((w - 2 * margin_x) * 0.14)
+        slots_x2 = w - margin_x - int((w - 2 * margin_x) * 0.04)
         step_x = (slots_x2 - slots_x1) / len(slots)
+        box_w = max(84, int(step_x * 0.74))
+        box_h = max(68, min(int((ry2 - ry1) * 0.68), 116))
         cy = (ry1 + ry2) // 2
 
         for s_i, val in enumerate(slots):
@@ -1371,20 +1398,24 @@ def render_fresh_worksheet_page(
             by2 = cy + box_h // 2
 
             val_str = str(val or "").strip()
+            draw.rounded_rectangle([bx1, by1, bx2, by2], radius=12, outline=(85, 110, 100), fill=(255, 255, 255), width=3)
             if val_str:
-                draw.rounded_rectangle([bx1, by1, bx2, by2], radius=8, outline=(90, 110, 100), fill=(255, 255, 255), width=2)
                 bb = draw.textbbox((0, 0), val_str, font=slot_font)
-                tw, th = bb[2] - bb[0], bb[3] - bb[1]
-                tx = cx - tw // 2 - bb[0]
-                ty = cy - th // 2 - bb[1]
-                txt_col = (210, 35, 42) if is_answer_key else (25, 25, 25)
+                tw_s, th_s = bb[2] - bb[0], bb[3] - bb[1]
+                tx = cx - tw_s // 2 - bb[0]
+                ty = cy - th_s // 2 - bb[1]
+                txt_col = (210, 35, 42) if is_answer_key else (20, 20, 20)
                 draw.text((tx, ty), val_str, fill=txt_col, font=slot_font)
-            else:
-                draw.rounded_rectangle([bx1, by1, bx2, by2], radius=8, outline=(120, 130, 140), fill=(255, 255, 255), width=2)
 
-    footer_str = f"Page {page_number} of {total_pages} • {pattern.get('grade_level', '')}"
-    draw.text((margin_x + 24, h - top_y - int(h * 0.032)), footer_str, fill=(95, 95, 95), font=sub_font)
+    grade_txt = str(pattern.get("grade_level") or "").strip()
+    footer_str = f"Page {page_number} of {total_pages}" + (f"  -  {grade_txt}" if grade_txt else "")
+    fb = draw.textbbox((0, 0), footer_str, font=sub_font)
+    fx = (w - (fb[2] - fb[0])) // 2 - fb[0]
+    fy = h - top_y - sub_px - 18 - fb[1]
+    draw.text((fx, fy), footer_str, fill=(90, 90, 90), font=sub_font)
+
     return canvas
+
 
 
 def export_cloned_pdf(
