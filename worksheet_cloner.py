@@ -39,6 +39,41 @@ def _load_font(font_path: Optional[str], size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default()
 
 
+def _pt_to_px(pt_size: float, dpi: int = 200, boost: float = 1.65) -> int:
+    """แปลงขนาดพอยต์ (เช่น 20 สำหรับหัวข้อ, 18 สำหรับโจทย์) เป็นพิกเซลให้เด่นอ่านง่ายบนใบงาน"""
+    return max(16, int(round(float(pt_size) * (max(72, int(dpi)) / 72.0) * boost)))
+
+
+def _draw_centered_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    center_x: float,
+    center_y: float,
+    font: ImageFont.FreeTypeFont,
+    fill: Tuple[int, int, int],
+    max_width: Optional[float] = None,
+) -> None:
+    """วาดข้อความให้อยู่กึ่งกลางจุด (center_x, center_y) อย่างแม่นยำโดยอิง bounding box จริง"""
+    if not text:
+        return
+    use_font = font
+    if max_width is not None and max_width > 10:
+        bbox = draw.textbbox((0, 0), text, font=use_font)
+        tw = bbox[2] - bbox[0]
+        if tw > max_width and getattr(use_font, "size", None):
+            ratio = max_width / max(1.0, float(tw))
+            new_sz = max(14, int(float(use_font.size) * ratio))
+            font_path = getattr(use_font, "path", None)
+            use_font = _load_font(font_path, new_sz)
+
+    bb = draw.textbbox((0, 0), text, font=use_font)
+    tw = bb[2] - bb[0]
+    th = bb[3] - bb[1]
+    tx = center_x - (tw / 2.0) - bb[0]
+    ty = center_y - (th / 2.0) - bb[1]
+    draw.text((tx, ty), text, fill=fill, font=use_font)
+
+
 def fit_font_to_target_height(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -47,19 +82,19 @@ def fit_font_to_target_height(
     font_path: Optional[str] = None,
 ) -> ImageFont.FreeTypeFont:
     """ปรับขนาดฟอนต์ให้สูงเท่ากับตัวเลขต้นฉบับในภาพจริง (target_height_px) และไม่ล้นความกว้างช่อง"""
-    desired_h = max(10, int(target_height_px))
+    desired_h = max(12, int(target_height_px))
     best_font = _load_font(font_path, desired_h)
     probe = _load_font(font_path, 40)
     pb = draw.textbbox((0, 0), text or "0", font=probe)
     probe_h = max(1, pb[3] - pb[1])
-    est_size = max(10, min(180, int(round(40.0 * (desired_h / probe_h)))))
+    est_size = max(12, min(180, int(round(40.0 * (desired_h / probe_h)))))
 
-    for sz in range(est_size + 4, 9, -1):
+    for sz in range(est_size + 4, 11, -1):
         f = _load_font(font_path, sz)
         bb = draw.textbbox((0, 0), text or "0", font=f)
         th = bb[3] - bb[1]
         tw = bb[2] - bb[0]
-        if th <= int(desired_h * 1.06) and tw <= max(12, max_width_px):
+        if th <= int(desired_h * 1.08) and tw <= max(14, max_width_px):
             return f
     return best_font
 
@@ -70,14 +105,14 @@ def _fit_text_font(
     box_w: int,
     box_h: int,
     font_path: Optional[str] = None,
-    min_size: int = 22,
+    min_size: int = 24,
     max_size: int = 120,
     font_scale: float = 1.15,
 ) -> ImageFont.FreeTypeFont:
     """คำนวณขนาดฟอนต์ให้ใหญ่และชัดเจนพอดีกับกรอบสล็อต"""
     scale = max(0.5, float(font_scale))
-    target_w = max(18, int(box_w * 1.25 * scale))
-    target_h = max(18, int(box_h * 1.35 * scale))
+    target_w = max(20, int(box_w * 1.25 * scale))
+    target_h = max(20, int(box_h * 1.35 * scale))
     upper = max(min_size, min(max_size, int(max(target_h, target_w * 0.9) * scale)))
     for size in range(upper, min_size - 1, -2):
         font = _load_font(font_path, size)
@@ -987,9 +1022,11 @@ def render_cloned_page(
     offsets = slot_offsets or {}
     scanned_digit_h = layout_data.get("target_digit_height_px")
 
-    slot_max_font = max(48, int(img_h * 0.036))
-    slot_min_font = max(18, int(img_h * 0.014))
-    box_max_font = max(56, int(img_h * 0.042))
+    # กำหนดสเกลอ้างอิงให้ตัวเลขโจทย์เด่นสมส่วน (ขนาดฐาน ~18pt)
+    base_prob_px = _pt_to_px(18, dpi=max(120, int(round(img_h / 11.0))), boost=1.45)
+    slot_max_font = max(base_prob_px, int(img_h * 0.036))
+    slot_min_font = max(base_prob_px, int(img_h * 0.018))
+    box_max_font = max(base_prob_px, int(img_h * 0.042))
 
     for idx, item in enumerate(items):
         if idx >= len(page_problems):
@@ -1047,10 +1084,11 @@ def render_cloned_page(
 
                 if draw_str:
                     if scanned_digit_h:
+                        desired_h = max(base_prob_px, int(round(float(scanned_digit_h) * font_scale)))
                         font = fit_font_to_target_height(
                             draw=draw,
                             text=draw_str,
-                            target_height_px=int(round(float(scanned_digit_h) * font_scale)),
+                            target_height_px=desired_h,
                             max_width_px=max(16, int(bw * 1.1)),
                             font_path=font_path,
                         )
@@ -1065,11 +1103,15 @@ def render_cloned_page(
                             max_size=slot_max_font,
                             font_scale=font_scale,
                         )
-                    bbox = draw.textbbox((0, 0), draw_str, font=font)
-                    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-                    tx = x1 + (bw - tw) // 2 - bbox[0]
-                    ty = y1 + (bh - th) // 2 - bbox[1]
-                    draw.text((tx, ty), draw_str, fill=fill_rgb, font=font)
+                    _draw_centered_text(
+                        draw=draw,
+                        text=draw_str,
+                        center_x=x1 + bw / 2.0,
+                        center_y=y1 + bh / 2.0,
+                        font=font,
+                        fill=fill_rgb,
+                        max_width=bw * 1.15,
+                    )
         else:
             p_text = str(prob.get("prompt", "")).strip()
             a_text = str(prob.get("answer", "")).strip()
@@ -1087,11 +1129,15 @@ def render_cloned_page(
                     max_size=box_max_font,
                     font_scale=font_scale,
                 )
-                bbox = draw.textbbox((0, 0), p_text, font=font)
-                tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-                tx = x1 + (bw - tw) // 2 - bbox[0]
-                ty = y1 + (bh - th) // 2 - bbox[1]
-                draw.text((tx, ty), p_text, fill=text_color, font=font)
+                _draw_centered_text(
+                    draw=draw,
+                    text=p_text,
+                    center_x=x1 + bw / 2.0,
+                    center_y=y1 + bh / 2.0,
+                    font=font,
+                    fill=text_color,
+                    max_width=bw * 1.15,
+                )
 
             if is_answer_key and a_text:
                 a_px = _norm_to_px(item.get("answer_box"), img_w, img_h)
@@ -1108,11 +1154,15 @@ def render_cloned_page(
                         max_size=box_max_font,
                         font_scale=font_scale,
                     )
-                    abbox = draw.textbbox((0, 0), a_text, font=afont)
-                    atw, ath = abbox[2] - abbox[0], abbox[3] - abbox[1]
-                    atx = ax1 + (abw - atw) // 2 - abbox[0]
-                    aty = ay1 + (abh - ath) // 2 - abbox[1]
-                    draw.text((atx, aty), a_text, fill=answer_color, font=afont)
+                    _draw_centered_text(
+                        draw=draw,
+                        text=a_text,
+                        center_x=ax1 + abw / 2.0,
+                        center_y=ay1 + abh / 2.0,
+                        font=afont,
+                        fill=answer_color,
+                        max_width=abw * 1.15,
+                    )
 
     if page_label:
         badge_font = _load_font(font_path, max(18, int(img_h * 0.018)))
@@ -1297,21 +1347,20 @@ def render_fresh_worksheet_page(
 ) -> Image.Image:
     """
     วาดหน้าใบงานใหม่ลงหน้ากระดาษ US Letter (8.5" x 11")
-    กำหนดขนาดหัวข้อ (20) และโจทย์ (18) ชัดเจน จัดหัวข้อให้อยู่กึ่งกลางสมส่วนทุกหน้า
+    กำหนดขนาดหัวข้อ = 20 และโจทย์ = 18 ให้เด่นชัดเจนและจัดกึ่งกลางสมส่วนในทุกใบงาน
     """
     w = int(8.5 * dpi)
     h = int(11.0 * dpi)
     canvas = Image.new("RGB", (w, h), (255, 255, 255))
     draw = ImageDraw.Draw(canvas)
 
-    margin_x = int(w * 0.065)
-    top_y = int(h * 0.045)
+    margin_x = int(w * 0.06)
+    top_y = int(h * 0.04)
 
-    # กำหนดขนาดอ้างอิง หัวข้อ = 20, โจทย์ = 18 และปรับสเกลตาม DPI ให้เด่นอ่านง่าย
-    scale_factor = (dpi / 72.0) * 1.38
-    title_px = max(24, int(round(20 * scale_factor)))
-    problem_px = max(22, int(round(18 * scale_factor)))
-    sub_px = max(16, int(round(13 * scale_factor)))
+    # กำหนดขนาดหัวข้อ (20) และโจทย์ (18) พร้อมสเกลให้เด่นชัดและสมส่วนบนหน้ากระดาษ
+    title_px = _pt_to_px(20, dpi=dpi, boost=1.75)
+    problem_px = _pt_to_px(18, dpi=dpi, boost=1.75)
+    sub_px = _pt_to_px(12, dpi=dpi, boost=1.45)
 
     title_str = str(pattern.get("worksheet_title") or "Math Practice Worksheet").strip()
     if is_answer_key:
@@ -1322,16 +1371,30 @@ def render_fresh_worksheet_page(
     item_font = _load_font(font_path, problem_px)
     slot_font = _load_font(font_path, problem_px)
 
-    # กรอบนอกและหัวใบงานจัดกึ่งกลาง
-    draw.rounded_rectangle([margin_x, top_y, w - margin_x, h - top_y], radius=24, outline=(95, 130, 115), width=4)
+    # กรอบนอกของใบงาน
+    draw.rounded_rectangle(
+        [margin_x, top_y, w - margin_x, h - top_y],
+        radius=24,
+        outline=(95, 130, 115),
+        width=4,
+    )
 
+    # หัวข้ออยู่ตรงกลางแนวนอนเสมอ และปรับขนาดอัตโนมัติหากยาวเกินขอบกรอบ
     tb = draw.textbbox((0, 0), title_str, font=title_font)
     tw, th = tb[2] - tb[0], tb[3] - tb[1]
-    title_x = (w - tw) // 2 - tb[0]
-    title_y = top_y + 24 - tb[1]
-    draw.text((title_x, title_y), title_str, fill=(25, 45, 35), font=title_font)
+    max_title_w = (w - 2 * margin_x) - 80
+    title_center_y = top_y + max(36, int(th * 0.75))
+    _draw_centered_text(
+        draw=draw,
+        text=title_str,
+        center_x=w / 2.0,
+        center_y=title_center_y,
+        font=title_font,
+        fill=(25, 45, 35),
+        max_width=max_title_w,
+    )
 
-    cursor_y = title_y + th + 28
+    cursor_y = int(title_center_y + th / 2.0 + max(24, int(h * 0.015)))
     if not is_answer_key:
         draw.text(
             (margin_x + 32, cursor_y),
@@ -1339,25 +1402,26 @@ def render_fresh_worksheet_page(
             fill=(55, 55, 55),
             font=sub_font,
         )
-        cursor_y += sub_px + 20
+        cursor_y += sub_px + max(16, int(h * 0.008))
 
     inst_str = str(pattern.get("instructions") or "Complete each item carefully.").strip()
     draw.text((margin_x + 32, cursor_y), inst_str, fill=(40, 40, 40), font=sub_font)
 
-    div_y = cursor_y + sub_px + 24
+    div_y = cursor_y + sub_px + max(18, int(h * 0.01))
     draw.line([margin_x + 20, div_y, w - margin_x - 20, div_y], fill=(175, 195, 185), width=3)
 
-    # โซนโจทย์แต่ละข้อ
-    body_top = div_y + 24
-    body_bottom = h - top_y - (sub_px + 36)
+    # โซนโจทย์แต่ละข้อ จัดสมส่วนทั้งหน้า
+    footer_zone_h = sub_px + max(36, int(h * 0.02))
+    body_top = div_y + max(20, int(h * 0.012))
+    body_bottom = h - top_y - footer_zone_h
     n_items = max(1, len(page_items))
     row_h = (body_bottom - body_top) / n_items
 
     for idx, it in enumerate(page_items):
-        ry1 = int(body_top + idx * row_h + row_h * 0.08)
-        ry2 = int(body_top + (idx + 1) * row_h - row_h * 0.08)
+        ry1 = int(body_top + idx * row_h + row_h * 0.07)
+        ry2 = int(body_top + (idx + 1) * row_h - row_h * 0.07)
         draw.rounded_rectangle(
-            [margin_x + 28, ry1, w - margin_x - 28, ry2],
+            [margin_x + 24, ry1, w - margin_x - 24, ry2],
             radius=16,
             outline=(140, 165, 155),
             fill=(248, 252, 250) if idx % 2 == 1 else (255, 255, 255),
@@ -1366,56 +1430,80 @@ def render_fresh_worksheet_page(
 
         q_label = f"{it.get('no', idx + 1)}."
         qb = draw.textbbox((0, 0), q_label, font=item_font)
-        q_cy = (ry1 + ry2) // 2 - (qb[3] - qb[1]) // 2 - qb[1]
-        draw.text((margin_x + 48, q_cy), q_label, fill=(30, 30, 30), font=item_font)
+        q_w = qb[2] - qb[0]
+        _draw_centered_text(
+            draw=draw,
+            text=q_label,
+            center_x=margin_x + 38 + q_w / 2.0,
+            center_y=(ry1 + ry2) / 2.0,
+            font=item_font,
+            fill=(30, 30, 30),
+        )
 
         slots = it.get("slot_answers") if is_answer_key else (it.get("slot_values") or [])
         if not slots:
             txt = str(it.get("answer") if is_answer_key else it.get("prompt", "")).strip()
             if txt:
                 pb = draw.textbbox((0, 0), txt, font=slot_font)
-                p_cy = (ry1 + ry2) // 2 - (pb[3] - pb[1]) // 2 - pb[1]
-                draw.text(
-                    (margin_x + 120, p_cy),
-                    txt,
-                    fill=(210, 35, 42) if is_answer_key else (25, 25, 25),
+                p_w = pb[2] - pb[0]
+                _draw_centered_text(
+                    draw=draw,
+                    text=txt,
+                    center_x=margin_x + 115 + p_w / 2.0,
+                    center_y=(ry1 + ry2) / 2.0,
                     font=slot_font,
+                    fill=(210, 35, 42) if is_answer_key else (25, 25, 25),
+                    max_width=(w - 2 * margin_x) * 0.78,
                 )
             continue
 
-        slots_x1 = margin_x + int((w - 2 * margin_x) * 0.14)
-        slots_x2 = w - margin_x - int((w - 2 * margin_x) * 0.04)
+        slots_x1 = margin_x + int((w - 2 * margin_x) * 0.13)
+        slots_x2 = w - margin_x - int((w - 2 * margin_x) * 0.035)
         step_x = (slots_x2 - slots_x1) / len(slots)
         box_w = max(84, int(step_x * 0.74))
-        box_h = max(68, min(int((ry2 - ry1) * 0.68), 116))
-        cy = (ry1 + ry2) // 2
+        box_h = max(66, min(int((ry2 - ry1) * 0.68), 116))
+        cy = (ry1 + ry2) / 2.0
 
         for s_i, val in enumerate(slots):
-            cx = int(slots_x1 + s_i * step_x + step_x * 0.5)
-            bx1 = cx - box_w // 2
-            bx2 = cx + box_w // 2
-            by1 = cy - box_h // 2
-            by2 = cy + box_h // 2
+            cx = slots_x1 + s_i * step_x + step_x * 0.5
+            bx1 = int(cx - box_w / 2.0)
+            bx2 = int(cx + box_w / 2.0)
+            by1 = int(cy - box_h / 2.0)
+            by2 = int(cy + box_h / 2.0)
 
             val_str = str(val or "").strip()
-            draw.rounded_rectangle([bx1, by1, bx2, by2], radius=12, outline=(85, 110, 100), fill=(255, 255, 255), width=3)
+            draw.rounded_rectangle(
+                [bx1, by1, bx2, by2],
+                radius=12,
+                outline=(85, 110, 100),
+                fill=(255, 255, 255),
+                width=3,
+            )
             if val_str:
-                bb = draw.textbbox((0, 0), val_str, font=slot_font)
-                tw_s, th_s = bb[2] - bb[0], bb[3] - bb[1]
-                tx = cx - tw_s // 2 - bb[0]
-                ty = cy - th_s // 2 - bb[1]
                 txt_col = (210, 35, 42) if is_answer_key else (20, 20, 20)
-                draw.text((tx, ty), val_str, fill=txt_col, font=slot_font)
+                _draw_centered_text(
+                    draw=draw,
+                    text=val_str,
+                    center_x=cx,
+                    center_y=cy,
+                    font=slot_font,
+                    fill=txt_col,
+                    max_width=box_w * 0.85,
+                )
 
     grade_txt = str(pattern.get("grade_level") or "").strip()
     footer_str = f"Page {page_number} of {total_pages}" + (f"  -  {grade_txt}" if grade_txt else "")
-    fb = draw.textbbox((0, 0), footer_str, font=sub_font)
-    fx = (w - (fb[2] - fb[0])) // 2 - fb[0]
-    fy = h - top_y - sub_px - 18 - fb[1]
-    draw.text((fx, fy), footer_str, fill=(90, 90, 90), font=sub_font)
+    _draw_centered_text(
+        draw=draw,
+        text=footer_str,
+        center_x=w / 2.0,
+        center_y=h - top_y - (footer_zone_h / 2.0),
+        font=sub_font,
+        fill=(90, 90, 90),
+        max_width=(w - 2 * margin_x) - 60,
+    )
 
     return canvas
-
 
 
 def export_cloned_pdf(
