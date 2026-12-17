@@ -3,7 +3,7 @@ import json
 import math
 import os
 import re
-from typing import List, Dict, Tuple, Optional, Any
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -67,19 +67,36 @@ def _norm_to_px(box_2d: List[int], img_w: int, img_h: int) -> Tuple[int, int, in
     return x1, y1, x2, y2
 
 
+def _candidate_gemini_models(preferred_model: Optional[str] = None) -> List[str]:
+    """สร้างรายชื่อโมเดลสำรองตามลำดับ เพื่อลดโอกาสเจอ ClientError จากชื่อโมเดล"""
+    models: List[str] = []
+    for m in [
+        preferred_model,
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-2.5-flash",
+    ]:
+        if m and str(m).strip() and str(m).strip() not in models:
+            models.append(str(m).strip())
+    return models
+
+
 # ---------------------------------------------------------
 # 2. วิเคราะห์ภาพใบงานต้นฉบับด้วย Gemini Vision
 # ---------------------------------------------------------
 def analyze_worksheet_layout(
     image: Image.Image,
     api_key: str,
-    model_name: str = "gemini-2.5-flash",
+    model_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     ส่งภาพใบงานต้นฉบับให้ Gemini Vision สกัดพิกัดของโจทย์แต่ละข้อ
     คืนค่าเป็น dict ที่มี summary และรายการ items พร้อม problem_box และ answer_box
     """
-    client = genai.Client(api_key=api_key)
+    if not api_key or not str(api_key).strip():
+        raise ValueError("ไม่พบ Gemini API Key กรุณากรอก API Key ในแถบด้านซ้ายก่อนใช้งาน")
+
+    client = genai.Client(api_key=str(api_key).strip())
 
     prompt = """
 Analyze this printable worksheet image carefully.
@@ -109,14 +126,28 @@ Rules for boxes:
 - Do NOT include the page title, Name/Date header, or instructions in `items`.
 """
 
-    response = client.models.generate_content(
-        model=model_name,
-        contents=[image.convert("RGB"), prompt],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.1,
-        ),
-    )
+    response = None
+    last_error: Optional[Exception] = None
+    for m_name in _candidate_gemini_models(model_name):
+        try:
+            response = client.models.generate_content(
+                model=m_name,
+                contents=[image.convert("RGB"), prompt],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.1,
+                ),
+            )
+            if response is not None:
+                break
+        except Exception as e:
+            last_error = e
+            continue
+
+    if response is None:
+        raise RuntimeError(
+            f"เรียก Gemini Vision ไม่สำเร็จ (ตรวจสอบ API Key, Quota หรือชื่อโมเดล): {last_error}"
+        )
 
     raw_text = response.text or "{}"
     try:
@@ -155,7 +186,6 @@ def erase_region(
     if x2 <= x1 or y2 <= y1:
         return
 
-    # เก็บตัวอย่างสีจากขอบด้านนอกกล่อง (ความหนา 3 px)
     border_pixels = []
     if y1 > 2:
         border_pixels.append(img_arr[max(0, y1 - 3):y1, x1:x2].reshape(-1, 3))
@@ -168,7 +198,6 @@ def erase_region(
 
     if border_pixels:
         sample = np.vstack(border_pixels)
-        # กรองเอาเฉพาะพิกเซลที่สว่าง (ป้องกันการไปดูดสีเส้นกรอบสีดำมาเติม)
         brightness = sample.mean(axis=1)
         bright_mask = brightness >= np.percentile(brightness, 60)
         fill_color = np.median(sample[bright_mask], axis=0).astype(np.uint8)
@@ -204,11 +233,14 @@ def generate_cloned_problems(
     num_pages: int,
     api_key: str,
     custom_instruction: str = "",
-    model_name: str = "gemini-2.5-flash",
+    model_name: Optional[str] = None,
 ) -> List[List[Dict[str, str]]]:
     """
     คืนค่า list ของหน้า -> แต่ละหน้าเป็น list ของ {"prompt": ..., "answer": ...}
     """
+    if not api_key or not str(api_key).strip():
+        raise ValueError("ไม่พบ Gemini API Key กรุณากรอก API Key ในแถบด้านซ้ายก่อนใช้งาน")
+
     items = layout_data.get("items", [])
     per_page = len(items)
     if per_page == 0:
@@ -218,7 +250,7 @@ def generate_cloned_problems(
     worksheet_type = layout_data.get("worksheet_type", "worksheet problem")
     difficulty = layout_data.get("difficulty_notes", "")
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=str(api_key).strip())
     prompt = f"""
 Generate {num_pages} NEW unique worksheet pages matching this exact style:
 - Type: {worksheet_type}
@@ -242,14 +274,28 @@ Rules:
 }}
 """
 
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.7,
-        ),
-    )
+    response = None
+    last_error: Optional[Exception] = None
+    for m_name in _candidate_gemini_models(model_name):
+        try:
+            response = client.models.generate_content(
+                model=m_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.7,
+                ),
+            )
+            if response is not None:
+                break
+        except Exception as e:
+            last_error = e
+            continue
+
+    if response is None:
+        raise RuntimeError(
+            f"เรียก Gemini เจนโจทย์ใหม่ไม่สำเร็จ (ตรวจสอบ API Key, Quota หรือชื่อโมเดล): {last_error}"
+        )
 
     raw_text = response.text or "{}"
     try:
@@ -259,7 +305,6 @@ Rules:
         data = json.loads(match.group(0)) if match else {"pages": []}
 
     pages = data.get("pages", [])
-    # ปรับให้จำนวนหน้าและจำนวนข้อต่อหน้าตรงเป๊ะ
     normalized_pages = []
     for p_idx in range(num_pages):
         src_page = pages[p_idx] if p_idx < len(pages) else (pages[-1] if pages else [])
@@ -303,7 +348,6 @@ def render_cloned_page(
         p_text = prob.get("prompt", "").strip()
         a_text = prob.get("answer", "").strip()
 
-        # วาดโจทย์ลงใน problem_box
         p_box = item.get("problem_box")
         if p_box and len(p_box) == 4 and p_text:
             x1, y1, x2, y2 = _norm_to_px(p_box, img_w, img_h)
@@ -315,7 +359,6 @@ def render_cloned_page(
             ty = y1 + (bh - th) // 2 - bbox[1]
             draw.text((tx, ty), p_text, fill=text_color, font=font)
 
-        # วาดคำตอบลงใน answer_box เฉพาะหน้า Answer Key
         if is_answer_key and a_text:
             a_box = item.get("answer_box")
             if a_box and len(a_box) == 4:
@@ -328,7 +371,6 @@ def render_cloned_page(
                 aty = ay1 + (abh - ath) // 2 - abbox[1]
                 draw.text((atx, aty), a_text, fill=answer_color, font=afont)
 
-    # ติดป้ายมุมบนขวาสำหรับ Answer Key หรือเลขหน้า
     if page_label:
         badge_font = _load_font(font_path, max(16, int(img_h * 0.018)))
         draw.text(
@@ -359,7 +401,6 @@ def export_cloned_pdf(
     for p in pages:
         canvas = Image.new("RGB", (target_w, target_h), (255, 255, 255))
         p_rgb = p.convert("RGB")
-        # ย่อ/ขยายรักษาสัดส่วนให้พอดี US Letter
         ratio = min(target_w / p_rgb.width, target_h / p_rgb.height)
         new_w = int(p_rgb.width * ratio)
         new_h = int(p_rgb.height * ratio)
