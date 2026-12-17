@@ -60,15 +60,21 @@ def _draw_layout_debug_boxes(
     base_img: Image.Image,
     layout_data: Dict[str, Any],
 ) -> Image.Image:
-    """วาดกรอบพิกัด slots และ problem_box ทับบนภาพเพื่อตรวจความแม่นยำก่อนเจนจริง"""
+    """วาดกรอบพิกัด slots และ image_box ทับบนภาพเพื่อตรวจความแม่นยำก่อนเจนจริง"""
     canvas = base_img.copy().convert("RGB")
     draw = ImageDraw.Draw(canvas)
     img_w, img_h = canvas.size
 
     for item in layout_data.get("items", []):
         item_id = item.get("id", "?")
-        slots = item.get("slots") or []
 
+        img_px = _norm_box_to_px(item.get("image_box"), img_w, img_h)
+        if img_px:
+            ix1, iy1, ix2, iy2 = img_px
+            draw.rectangle([ix1, iy1, ix2, iy2], outline=(140, 40, 200), width=2)
+            draw.text((ix1 + 2, max(0, iy1 - 12)), f"IMG#{item_id}", fill=(140, 40, 200))
+
+        slots = item.get("slots") or []
         if isinstance(slots, list) and len(slots) > 0:
             for idx, sl in enumerate(slots, start=1):
                 px = _norm_box_to_px(sl.get("box"), img_w, img_h)
@@ -481,8 +487,8 @@ def render_logo_and_cover_studio_ui(
 
 
 def render_clone_worksheet_ui(api_key: str) -> None:
-    st.subheader("Clone Worksheet (ก็อปปี้รูปแบบจากใบงานต้นฉบับ)")
-    st.caption("อัปโหลดภาพใบงานต้นฉบับ -> วิเคราะห์กล่องโจทย์ -> ลบโจทย์เก่า -> เจนโจทย์ใหม่ + เฉลย -> Export PDF")
+    st.subheader("Clone Worksheet (กำหนดกรอบสล็อต & ก็อปปี้รูปแบบ)")
+    st.caption("อัปโหลดใบงาน -> วิเคราะห์กรอบสล็อต (ตัวเลข/ช่องว่าง/รูป) -> ลบเฉพาะจุดที่เปลี่ยน -> เจนใหม่ตรงตำแหน่งเดิม")
 
     uploaded_file = st.file_uploader(
         "อัปโหลดภาพใบงานต้นฉบับ (PNG / JPG)",
@@ -495,20 +501,40 @@ def render_clone_worksheet_ui(api_key: str) -> None:
     src_img = Image.open(uploaded_file).convert("RGB")
     st.image(src_img, caption="ภาพใบงานต้นฉบับ", width=360)
 
+    replace_imgs = st.checkbox(
+        "เปลี่ยนรูปภาพประกอบในกรอบ IMG# ด้วยรูปที่อัปโหลดเอง",
+        value=False,
+        key="clone_replace_slot_imgs",
+    )
+    uploaded_slot_imgs: List[Image.Image] = []
+    if replace_imgs:
+        img_files = st.file_uploader(
+            "อัปโหลดรูปภาพใหม่สำหรับสล็อตภาพประกอบ (เลือกได้หลายรูป)",
+            type=["png", "jpg", "jpeg", "webp"],
+            accept_multiple_files=True,
+            key="clone_slot_img_files",
+        )
+        if img_files:
+            uploaded_slot_imgs = [Image.open(f).convert("RGBA") for f in img_files]
+
     active_model = _get_active_gemini_model()
 
-    if st.button("1. วิเคราะห์ตำแหน่งโจทย์และลบโจทย์เก่า", key="btn_clone_analyze"):
+    if st.button("1. วิเคราะห์กรอบสล็อตและสร้างแม่แบบ", key="btn_clone_analyze"):
         if not api_key:
             st.error("กรุณากรอก Gemini API Key ก่อน")
         else:
             try:
-                with st.spinner("กำลังให้ Gemini Vision วิเคราะห์พิกัดโจทย์..."):
+                with st.spinner("กำลังให้ Gemini Vision วิเคราะห์กรอบสล็อต..."):
                     layout = analyze_worksheet_layout(
                         src_img,
                         api_key=api_key,
                         model_name=active_model,
                     )
-                    clean_tpl = create_clean_template(src_img, layout)
+                    clean_tpl = create_clean_template(
+                        src_img,
+                        layout,
+                        erase_image_slots=bool(replace_imgs and uploaded_slot_imgs),
+                    )
                     st.session_state["clone_layout"] = layout
                     st.session_state["clone_clean_tpl"] = clean_tpl
             except Exception as e:
@@ -521,20 +547,20 @@ def render_clone_worksheet_ui(api_key: str) -> None:
         st.success(
             f"ตรวจพบโจทย์ {len(layout.get('items', []))} ข้อ | ประเภท: {layout.get('worksheet_type', '-')}"
         )
-        st.image(clean_tpl, caption="แม่แบบที่ลบโจทย์เก่าออกแล้ว", width=360)
+        st.image(clean_tpl, caption="แม่แบบที่ลบเฉพาะจุดที่ต้องการเปลี่ยนแล้ว", width=360)
 
         show_boxes_key = "clone_show_debug_boxes"
         if show_boxes_key not in st.session_state:
             st.session_state[show_boxes_key] = False
 
-        if st.button("🔍 แสดง/ซ่อนกรอบพิกัด slots บนภาพ", key="btn_toggle_slot_boxes"):
+        if st.button("🔍 แสดง/ซ่อนกรอบสล็อตบนภาพ", key="btn_toggle_slot_boxes"):
             st.session_state[show_boxes_key] = not st.session_state[show_boxes_key]
 
         if st.session_state[show_boxes_key]:
             debug_img = _draw_layout_debug_boxes(src_img, layout)
             st.image(
                 debug_img,
-                caption="กรอบพิกัดที่ตรวจพบ (ฟ้า = ช่องตัวเลข, ส้ม = ช่องว่าง, เขียว = กล่องโจทย์)",
+                caption="กรอบสล็อต (ฟ้า = ตัวเลขเดิม, ส้ม = ช่องว่าง, ม่วง = สล็อตภาพประกอบ, เขียว = กล่องโจทย์)",
                 width=420,
             )
 
@@ -545,13 +571,13 @@ def render_clone_worksheet_ui(api_key: str) -> None:
             include_ans_key = st.checkbox("สร้างหน้าเฉลย (Answer Key) ต่อท้าย", value=True, key="clone_inc_key")
 
         extra_inst = st.text_input(
-            "คำสั่งเพิ่มเติมสำหรับโจทย์ใหม่ (เช่น เปลี่ยนเป็นตัวเลขไม่เกิน 50 หรือธีมสัตว์)",
+            "คำสั่งเพิ่มเติมสำหรับโจทย์ใหม่ (เช่น เปลี่ยนเป็นตัวเลขไม่เกิน 50 หรือเว้นช่องว่างแบบอื่น)",
             key="clone_extra_inst",
         )
 
         if st.button("2. สร้างชุดใบงานใหม่ & Export PDF", type="primary", key="btn_clone_generate"):
             try:
-                with st.spinner("กำลังเจนโจทย์ใหม่และวาดทับลงแม่แบบ..."):
+                with st.spinner("กำลังเจนโจทย์ใหม่และวาดลงกรอบสล็อต..."):
                     pages_probs = generate_cloned_problems(
                         layout_data=layout,
                         num_pages=int(num_pages),
@@ -560,6 +586,8 @@ def render_clone_worksheet_ui(api_key: str) -> None:
                         model_name=active_model,
                     )
                     rendered_pages: List[Image.Image] = []
+                    active_slot_imgs = uploaded_slot_imgs if (replace_imgs and uploaded_slot_imgs) else None
+
                     for idx, p_probs in enumerate(pages_probs, start=1):
                         rendered_pages.append(
                             render_cloned_page(
@@ -568,6 +596,7 @@ def render_clone_worksheet_ui(api_key: str) -> None:
                                 page_problems=p_probs,
                                 is_answer_key=False,
                                 page_label=f"Page {idx}",
+                                slot_images=active_slot_imgs,
                             )
                         )
                     if include_ans_key:
@@ -579,6 +608,7 @@ def render_clone_worksheet_ui(api_key: str) -> None:
                                     page_problems=p_probs,
                                     is_answer_key=True,
                                     page_label=f"Answer Key - Page {idx}",
+                                    slot_images=active_slot_imgs,
                                 )
                             )
 
