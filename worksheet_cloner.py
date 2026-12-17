@@ -72,12 +72,18 @@ def _candidate_gemini_models(preferred_model: Optional[str] = None) -> List[str]
     models: List[str] = []
     for m in [
         preferred_model,
+        "gemini-3.5-flash-lite",
         "gemini-3-flash-preview",
         "gemini-3.1-flash-lite-preview",
-        "gemini-2.5-flash",
     ]:
-        if m and str(m).strip() and str(m).strip() not in models:
-            models.append(str(m).strip())
+        if m and str(m).strip():
+            cleaned = str(m).strip().removeprefix("models/")
+            if "2.5" in cleaned:
+                continue
+            if cleaned not in models:
+                models.append(cleaned)
+    if not models:
+        models.append("gemini-3.5-flash-lite")
     return models
 
 
