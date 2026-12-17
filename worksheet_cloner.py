@@ -44,13 +44,15 @@ def _fit_text_font(
     box_w: int,
     box_h: int,
     font_path: Optional[str] = None,
-    min_size: int = 18,
-    max_size: int = 96,
+    min_size: int = 22,
+    max_size: int = 120,
+    font_scale: float = 1.0,
 ) -> ImageFont.FreeTypeFont:
     """คำนวณขนาดฟอนต์ให้ใหญ่และชัดเจนพอดีกับกรอบสล็อต"""
-    target_w = max(14, int(box_w * 1.15))
-    target_h = max(14, int(box_h * 1.15))
-    upper = max(min_size, min(max_size, int(target_h * 1.25)))
+    scale = max(0.5, float(font_scale))
+    target_w = max(18, int(box_w * 1.25 * scale))
+    target_h = max(18, int(box_h * 1.35 * scale))
+    upper = max(min_size, min(max_size, int(max(target_h, target_w * 0.9) * scale)))
     for size in range(upper, min_size - 1, -2):
         font = _load_font(font_path, size)
         bbox = draw.textbbox((0, 0), text, font=font)
@@ -59,6 +61,7 @@ def _fit_text_font(
         if tw <= target_w and th <= target_h:
             return font
     return _load_font(font_path, min_size)
+
 
 
 def _norm_to_px(
@@ -624,9 +627,9 @@ def render_cloned_page(
     items = layout_data.get("items", [])
     offsets = slot_offsets or {}
 
-    slot_max_font = max(36, int(img_h * 0.028))
-    slot_min_font = max(18, int(img_h * 0.014))
-    box_max_font = max(44, int(img_h * 0.034))
+        slot_max_font = max(48, int(img_h * 0.036))
+    slot_min_font = max(22, int(img_h * 0.016))
+    box_max_font = max(56, int(img_h * 0.042))
 
     for idx, item in enumerate(items):
         if idx >= len(page_problems):
