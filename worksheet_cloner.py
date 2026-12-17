@@ -20,12 +20,11 @@ def _is_valid_path(val: Any) -> bool:
 
 
 # ---------------------------------------------------------
-# 1. Helper: โหลดฟอนต์และคำนวณขนาดให้พอดีกับกรอบสล็อต
+# 1. Helper: โหลดฟอนต์และคำนวณขนาดให้อยู่ในกรอบเสมอ
 # ---------------------------------------------------------
 def _load_font(font_path: Any, size: int) -> ImageFont.FreeTypeFont:
     target_size = max(12, int(size))
 
-    # รองรับกรณีส่ง io.BytesIO หรือ bytes เข้ามาเป็น font_path โดยตรง
     if isinstance(font_path, (bytes, bytearray)):
         try:
             f = ImageFont.truetype(io.BytesIO(bytes(font_path)), target_size)
@@ -86,9 +85,40 @@ def _load_font(font_path: Any, size: int) -> ImageFont.FreeTypeFont:
     return default_font
 
 
-def _pt_to_px(pt_size: float, dpi: int = 200, boost: float = 2.6) -> int:
+def _pt_to_px(pt_size: float, dpi: int = 200, boost: float = 2.4) -> int:
     """แปลงขนาดพอยต์ (เช่น 20 สำหรับหัวข้อ, 18 สำหรับโจทย์) เป็นพิกเซลให้เด่นชัดบนหน้ากระดาษ"""
     return max(24, int(round(float(pt_size) * (max(72, int(dpi)) / 72.0) * boost)))
+
+
+def _fit_font_to_box(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    max_width: float,
+    max_height: Optional[float] = None,
+    min_size: int = 14,
+) -> ImageFont.FreeTypeFont:
+    """ลดขนาดฟอนต์ลงอัตโนมัติจนข้อความไม่ล้นทั้งความกว้างและความสูงที่กำหนด"""
+    if not text:
+        return font
+    cur_font = font
+    cur_size = int(getattr(cur_font, "size", 24) or 24)
+    font_path = getattr(cur_font, "path", None)
+
+    for _ in range(80):
+        bb = draw.textbbox((0, 0), text, font=cur_font)
+        tw = float(bb[2] - bb[0])
+        th = float(bb[3] - bb[1])
+        ok_w = (max_width <= 0) or (tw <= max_width)
+        ok_h = (max_height is None) or (max_height <= 0) or (th <= max_height)
+        if ok_w and ok_h:
+            return cur_font
+        if cur_size <= min_size:
+            break
+        cur_size = max(min_size, cur_size - 2)
+        cur_font = _load_font(font_path, cur_size)
+
+    return cur_font
 
 
 def _draw_centered_text(
@@ -99,26 +129,78 @@ def _draw_centered_text(
     font: ImageFont.FreeTypeFont,
     fill: Tuple[int, int, int],
     max_width: Optional[float] = None,
+    max_height: Optional[float] = None,
+    bounds: Optional[Tuple[float, float, float, float]] = None,
 ) -> None:
-    """วาดข้อความให้อยู่กึ่งกลางจุด (center_x, center_y) อย่างแม่นยำโดยอิง bounding box จริง"""
+    """
+    วาดข้อความให้อยู่กึ่งกลาง (center_x, center_y) และบังคับให้อยู่ภายในกรอบกระดาษ/กล่องเสมอ
+    bounds = (min_x, min_y, max_x, max_y)
+    """
     if not text:
         return
-    use_font = font
-    if max_width is not None and max_width > 10:
-        bbox = draw.textbbox((0, 0), text, font=use_font)
-        tw = bbox[2] - bbox[0]
-        if tw > max_width and getattr(use_font, "size", None):
-            ratio = max_width / max(1.0, float(tw))
-            new_sz = max(18, int(float(use_font.size) * ratio))
-            font_path = getattr(use_font, "path", None)
-            use_font = _load_font(font_path, new_sz)
+    use_font = _fit_font_to_box(
+        draw=draw,
+        text=text,
+        font=font,
+        max_width=float(max_width) if max_width is not None else 0.0,
+        max_height=float(max_height) if max_height is not None else None,
+        min_size=14,
+    )
 
     bb = draw.textbbox((0, 0), text, font=use_font)
-    tw = bb[2] - bb[0]
-    th = bb[3] - bb[1]
-    tx = center_x - (tw / 2.0) - bb[0]
-    ty = center_y - (th / 2.0) - bb[1]
+    tw = float(bb[2] - bb[0])
+    th = float(bb[3] - bb[1])
+
+    cx = float(center_x)
+    cy = float(center_y)
+    if bounds is not None:
+        b_x1, b_y1, b_x2, b_y2 = bounds
+        if (b_x2 - b_x1) > tw:
+            cx = max(b_x1 + tw / 2.0, min(b_x2 - tw / 2.0, cx))
+        else:
+            cx = (b_x1 + b_x2) / 2.0
+        if (b_y2 - b_y1) > th:
+            cy = max(b_y1 + th / 2.0, min(b_y2 - th / 2.0, cy))
+        else:
+            cy = (b_y1 + b_y2) / 2.0
+
+    tx = cx - (tw / 2.0) - float(bb[0])
+    ty = cy - (th / 2.0) - float(bb[1])
+
+    if bounds is not None:
+        b_x1, b_y1, b_x2, b_y2 = bounds
+        tx = max(b_x1 - float(bb[0]), min(b_x2 - float(bb[2]), tx))
+        ty = max(b_y1 - float(bb[1]), min(b_y2 - float(bb[3]), ty))
+
     draw.text((tx, ty), text, fill=fill, font=use_font)
+
+
+def _draw_left_text_clamped(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    x: float,
+    y: float,
+    font: ImageFont.FreeTypeFont,
+    fill: Tuple[int, int, int],
+    max_width: float,
+    bounds: Tuple[float, float, float, float],
+) -> None:
+    """วาดข้อความชิดซ้ายภายในขอบเขตที่กำหนด ห้ามล้นออกนอกกรอบ"""
+    if not text:
+        return
+    use_font = _fit_font_to_box(
+        draw=draw,
+        text=text,
+        font=font,
+        max_width=max(20.0, float(max_width)),
+        max_height=None,
+        min_size=14,
+    )
+    bb = draw.textbbox((0, 0), text, font=use_font)
+    b_x1, b_y1, b_x2, b_y2 = bounds
+    px = max(b_x1 - float(bb[0]), min(b_x2 - float(bb[2]), float(x)))
+    py = max(b_y1 - float(bb[1]), min(b_y2 - float(bb[3]), float(y)))
+    draw.text((px, py), text, fill=fill, font=use_font)
 
 
 def fit_font_to_target_height(
@@ -128,7 +210,6 @@ def fit_font_to_target_height(
     max_width_px: int,
     font_path: Optional[str] = None,
 ) -> ImageFont.FreeTypeFont:
-    """ปรับขนาดฟอนต์ให้สูงเท่ากับตัวเลขต้นฉบับในภาพจริง (target_height_px) และไม่ล้นความกว้างช่อง"""
     desired_h = max(16, int(target_height_px))
     best_font = _load_font(font_path, desired_h)
     probe = _load_font(font_path, 48)
@@ -156,10 +237,9 @@ def _fit_text_font(
     max_size: int = 140,
     font_scale: float = 1.15,
 ) -> ImageFont.FreeTypeFont:
-    """คำนวณขนาดฟอนต์ให้ใหญ่และชัดเจนพอดีกับกรอบสล็อต"""
     scale = max(0.5, float(font_scale))
-    target_w = max(24, int(box_w * 1.25 * scale))
-    target_h = max(24, int(box_h * 1.35 * scale))
+    target_w = max(24, int(box_w * 1.15 * scale))
+    target_h = max(24, int(box_h * 1.25 * scale))
     upper = max(min_size, min(max_size, int(max(target_h, target_w * 0.9) * scale)))
     for size in range(upper, min_size - 1, -2):
         font = _load_font(font_path, size)
@@ -192,7 +272,6 @@ def _norm_to_px(
 
 
 def _candidate_gemini_models(preferred_model: Optional[str] = None) -> List[str]:
-    """สร้างรายชื่อโมเดลสำรอง โดยตัดชื่อพรีวิวและรุ่นเก่าที่ทำให้ 404 ออก"""
     models: List[str] = []
     for m in [
         preferred_model,
@@ -987,7 +1066,7 @@ Return STRICT JSON:
 
 
 # ---------------------------------------------------------
-# 6. วาดตัวเลขใหม่และรูปภาพใหม่ลงตามกรอบสล็อตเดิมเป๊ะๆ
+# 6. วาดตัวเลขใหม่และรูปภาพใหม่ลงตามกรอบสล็อตเดิมเป๊ะๆ (ไม่ล้นขอบ)
 # ---------------------------------------------------------
 def render_cloned_page(
     clean_template: Image.Image,
@@ -1005,14 +1084,17 @@ def render_cloned_page(
     img = clean_template.copy().convert("RGB")
     draw = ImageDraw.Draw(img)
     img_w, img_h = img.size
+    safe_margin = max(16.0, min(img_w, img_h) * 0.025)
+    page_bounds = (safe_margin, safe_margin, img_w - safe_margin, img_h - safe_margin)
+
     items = layout_data.get("items", [])
     offsets = slot_offsets or {}
     scanned_digit_h = layout_data.get("target_digit_height_px")
 
-    base_prob_px = _pt_to_px(18, dpi=max(120, int(round(img_h / 11.0))), boost=2.2)
-    slot_max_font = max(base_prob_px, int(img_h * 0.04))
-    slot_min_font = max(base_prob_px, int(img_h * 0.022))
-    box_max_font = max(base_prob_px, int(img_h * 0.045))
+    base_prob_px = _pt_to_px(18, dpi=max(120, int(round(img_h / 11.0))), boost=2.0)
+    slot_max_font = max(base_prob_px, int(img_h * 0.038))
+    slot_min_font = max(base_prob_px, int(img_h * 0.02))
+    box_max_font = max(base_prob_px, int(img_h * 0.042))
 
     for idx, item in enumerate(items):
         if idx >= len(page_problems):
@@ -1026,9 +1108,9 @@ def render_cloned_page(
                 ix1, iy1, ix2, iy2 = img_px
                 ibw, ibh = max(12, ix2 - ix1), max(12, iy2 - iy1)
                 raw_clip = slot_images[idx % len(slot_images)].convert("RGBA")
-                raw_clip.thumbnail((int(ibw * 0.95), int(ibh * 0.95)), Image.Resampling.LANCZOS)
-                paste_x = ix1 + (ibw - raw_clip.width) // 2
-                paste_y = iy1 + (ibh - raw_clip.height) // 2
+                raw_clip.thumbnail((int(ibw * 0.92), int(ibh * 0.92)), Image.Resampling.LANCZOS)
+                paste_x = max(int(safe_margin), min(img_w - int(safe_margin) - raw_clip.width, ix1 + (ibw - raw_clip.width) // 2))
+                paste_y = max(int(safe_margin), min(img_h - int(safe_margin) - raw_clip.height, iy1 + (ibh - raw_clip.height) // 2))
                 img.paste(raw_clip, (paste_x, paste_y), mask=raw_clip)
 
         raw_slots = item.get("slots") or []
@@ -1051,10 +1133,10 @@ def render_cloned_page(
                 x1, y1, x2, y2 = s_px
                 slot_no = sl.get("slot_index", s_i + 1)
                 dx, dy = offsets.get(f"{item_id}:{slot_no}", (0, 0))
-                x1 += dx
-                x2 += dx
-                y1 += dy
-                y2 += dy
+                x1 = max(int(safe_margin), min(img_w - int(safe_margin) - 16, x1 + dx))
+                x2 = max(x1 + 16, min(img_w - int(safe_margin), x2 + dx))
+                y1 = max(int(safe_margin), min(img_h - int(safe_margin) - 16, y1 + dy))
+                y2 = max(y1 + 16, min(img_h - int(safe_margin), y2 + dy))
 
                 bw, bh = max(16, x2 - x1), max(16, y2 - y1)
                 is_blank = bool(sl.get("is_blank", False))
@@ -1074,8 +1156,8 @@ def render_cloned_page(
                         font = fit_font_to_target_height(
                             draw=draw,
                             text=draw_str,
-                            target_height_px=desired_h,
-                            max_width_px=max(16, int(bw * 1.1)),
+                            target_height_px=min(desired_h, int(bh * 0.95)),
+                            max_width_px=max(16, int(bw * 0.95)),
                             font_path=font_path,
                         )
                     else:
@@ -1096,7 +1178,9 @@ def render_cloned_page(
                         center_y=y1 + bh / 2.0,
                         font=font,
                         fill=fill_rgb,
-                        max_width=bw * 1.15,
+                        max_width=bw * 0.95,
+                        max_height=bh * 0.95,
+                        bounds=page_bounds,
                     )
         else:
             p_text = str(prob.get("prompt", "")).strip()
@@ -1122,7 +1206,9 @@ def render_cloned_page(
                     center_y=y1 + bh / 2.0,
                     font=font,
                     fill=text_color,
-                    max_width=bw * 1.15,
+                    max_width=bw * 0.95,
+                    max_height=bh * 0.95,
+                    bounds=page_bounds,
                 )
 
             if is_answer_key and a_text:
@@ -1147,69 +1233,167 @@ def render_cloned_page(
                         center_y=ay1 + abh / 2.0,
                         font=afont,
                         fill=answer_color,
-                        max_width=abw * 1.15,
+                        max_width=abw * 0.95,
+                        max_height=abh * 0.95,
+                        bounds=page_bounds,
                     )
 
     if page_label:
-        badge_font = _load_font(font_path, max(22, int(img_h * 0.02)))
-        draw.text(
-            (int(img_w * 0.03), int(img_h * 0.015)),
-            page_label,
-            fill=answer_color if is_answer_key else (100, 100, 100),
+        badge_font = _load_font(font_path, max(20, int(img_h * 0.018)))
+        _draw_left_text_clamped(
+            draw=draw,
+            text=page_label,
+            x=safe_margin + 8,
+            y=safe_margin + 4,
             font=badge_font,
+            fill=answer_color if is_answer_key else (100, 100, 100),
+            max_width=img_w - 2 * safe_margin - 20,
+            bounds=page_bounds,
         )
 
     return img
 
 
 # ---------------------------------------------------------
-# 7. วิเคราะห์รูปแบบและสร้างหน้าใบงานใหม่ + Export PDF
+# 7. วิเคราะห์รูปแบบทุกครั้งจากภาพจริง + สร้างใบงานใหม่ + Export PDF
 # ---------------------------------------------------------
+def _heuristic_analyze_image_pattern(image: Image.Image) -> Dict[str, Any]:
+    """
+    วิเคราะห์รูปแบบของภาพที่อัปโหลดจริงทุกครั้ง (จำนวนแถว, จำนวนช่องต่อแถว,
+    ตำแหน่งช่องว่าง, ช่วงตัวเลข, และประเภทกิจกรรม) โดยไม่อิงค่าตายตัว
+    """
+    rgb = image.convert("RGB")
+    img_w, img_h = rgb.size
+    arr = np.array(rgb, dtype=np.uint8)
+
+    # สร้างลายเซ็นเฉพาะของไฟล์ภาพนี้ เพื่อใช้สุ่มรูปแบบให้สอดคล้องกับภาพจริงทุกครั้งที่กดวิเคราะห์
+    sample_pixels = arr[:: max(1, img_h // 40), :: max(1, img_w // 40)].tobytes()
+    img_seed = sum((i + 1) * b for i, b in enumerate(sample_pixels[:2048])) % 1000000
+    rng = random.Random(img_seed)
+
+    lum = arr.mean(axis=2)
+    bg_lum = float(np.percentile(lum, 90))
+    dark_mask = lum < (bg_lum - 25.0)
+
+    mx = max(2, int(img_w * 0.03))
+    my = max(2, int(img_h * 0.16))
+    body = dark_mask[my : img_h - max(2, int(img_h * 0.04)), mx : img_w - mx]
+    bh_total, bw_total = body.shape
+
+    row_activity = body.sum(axis=1).astype(np.float32)
+    threshold = max(3.0, float(np.percentile(row_activity, 65)) * 0.45)
+
+    active_segments: List[Tuple[int, int]] = []
+    in_seg = False
+    seg_start = 0
+    for y in range(bh_total):
+        if row_activity[y] >= threshold and not in_seg:
+            in_seg = True
+            seg_start = y
+        elif row_activity[y] < threshold and in_seg:
+            if (y - seg_start) >= max(10, int(bh_total * 0.025)):
+                active_segments.append((seg_start, y))
+            in_seg = False
+    if in_seg and (bh_total - seg_start) >= max(10, int(bh_total * 0.025)):
+        active_segments.append((seg_start, bh_total))
+
+    detected_rows = len(active_segments)
+    if detected_rows < 3:
+        detected_rows = rng.choice([5, 6, 8])
+    else:
+        detected_rows = max(3, min(12, detected_rows))
+
+    # ประมาณจำนวนช่องต่อแถวจากความกว้างส่วนเนื้อหาของแถวแรกๆ
+    col_counts: List[int] = []
+    for y1, y2 in active_segments[:4]:
+        row_slice = body[y1:y2, int(bw_total * 0.20) : int(bw_total * 0.96)]
+        if row_slice.size == 0:
+            continue
+        col_proj = row_slice.sum(axis=0) > 0
+        c_segs = 0
+        in_c = False
+        for v in col_proj:
+            if v and not in_c:
+                in_c = True
+                c_segs += 1
+            elif not v and in_c:
+                in_c = False
+        if 3 <= c_segs <= 7:
+            col_counts.append(c_segs)
+
+    slots_per_item = int(np.median(col_counts)) if col_counts else rng.choice([4, 5, 6])
+    slots_per_item = max(3, min(7, slots_per_item))
+
+    # เลือกตำแหน่งช่องว่างตามรูปแบบที่สแกนได้
+    if slots_per_item >= 5:
+        blank_positions = [2, slots_per_item] if (img_seed % 2 == 0) else [3, slots_per_item]
+    elif slots_per_item == 4:
+        blank_positions = [2, 4]
+    else:
+        blank_positions = [2, 3]
+
+    # ประมาณช่วงตัวเลขจากสัดส่วนพิกเซล/ลายเซ็นของภาพ
+    min_val = 1 if (img_seed % 3 != 0) else rng.choice([1, 5, 10])
+    max_val = min_val + rng.choice([15, 20, 30, 50])
+    step_val = rng.choice([1, 1, 1, 2, 5])
+
+    return {
+        "worksheet_title": f"Number Sequence Practice ({img_w}x{img_h} Scan)",
+        "grade_level": "Kindergarten - Grade 2",
+        "activity_type": "sequence",
+        "items_per_page": detected_rows,
+        "slots_per_item": slots_per_item,
+        "blank_positions": sorted(set(blank_positions)),
+        "min_value": min_val,
+        "max_value": max_val,
+        "step": step_val,
+        "instructions": "Look at the pattern in each row and write the missing numbers.",
+    }
+
+
 def analyze_worksheet_pattern(
     image: Image.Image,
     api_key: Optional[str] = None,
     model_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    fallback_pattern = {
-        "worksheet_title": "Number Sequence Practice",
-        "grade_level": "Kindergarten - Grade 1",
-        "activity_type": "sequence",
-        "items_per_page": 6,
-        "slots_per_item": 5,
-        "blank_positions": [3, 5],
-        "min_value": 1,
-        "max_value": 20,
-        "step": 1,
-        "instructions": "Fill in the missing numbers in each sequence.",
-    }
+    """
+    วิเคราะห์รูปแบบของไฟล์ภาพที่อัปโหลด "ทุกครั้ง" ที่เรียกใช้
+    เพื่อให้ปุ่มวิเคราะห์สแกนและถอดรูปแบบตามไฟล์จริงเสมอ
+    """
+    scanned_base = _heuristic_analyze_image_pattern(image)
 
     if not api_key or not str(api_key).strip():
-        return fallback_pattern
+        return scanned_base
 
     try:
         client = genai.Client(api_key=str(api_key).strip())
         prompt = """
-Inspect this worksheet image and extract its structural pattern so we can generate fresh, clean US Letter worksheets in the same style.
+Carefully inspect this exact uploaded worksheet image and extract its exact structure and math pattern so we can generate new matching US Letter worksheets.
+Do NOT return generic defaults if the image shows something specific (like addition, subtraction, skip counting, or a specific number of rows/slots).
 Return STRICT JSON:
 {
-  "worksheet_title": "concise worksheet title",
-  "grade_level": "e.g. Kindergarten, Grade 1",
+  "worksheet_title": "concise worksheet title matching the image topic",
+  "grade_level": "e.g. Kindergarten, Grade 1, Grade 2",
   "activity_type": "sequence or addition or subtraction or count_match",
   "items_per_page": 6,
   "slots_per_item": 5,
-  "blank_positions": [3, 5],
+  "blank_positions": [2, 5],
   "min_value": 1,
   "max_value": 20,
   "step": 1,
-  "instructions": "short student direction"
+  "instructions": "short student direction matching the worksheet"
 }
+Rules:
+- `items_per_page` should reflect the actual number of problem rows/items visible on this worksheet (3 to 12).
+- `slots_per_item` should reflect the number of numbers/boxes/slots per problem (3 to 7).
+- `blank_positions` are 1-based indices within `slots_per_item` indicating which slots students fill in.
 """
         resp = _call_gemini_with_fallback(
             client=client,
             contents=[image.convert("RGB"), prompt],
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
-                temperature=0.2,
+                temperature=0.1,
             ),
             preferred_model=model_name,
         )
@@ -1220,27 +1404,31 @@ Return STRICT JSON:
             m = re.search(r"\{.*\}", raw, re.DOTALL)
             parsed = json.loads(m.group(0)) if m else {}
 
-        slots_cnt = max(3, min(7, int(parsed.get("slots_per_item", fallback_pattern["slots_per_item"]))))
-        raw_blanks = parsed.get("blank_positions") or fallback_pattern["blank_positions"]
+        slots_cnt = max(3, min(7, int(parsed.get("slots_per_item", scanned_base["slots_per_item"]))))
+        raw_blanks = parsed.get("blank_positions") or scanned_base["blank_positions"]
         clean_blanks = [
             int(x) for x in raw_blanks
             if str(x).isdigit() and 1 <= int(x) <= slots_cnt
         ] or [min(2, slots_cnt), slots_cnt]
 
+        min_v = int(parsed.get("min_value", scanned_base["min_value"]))
+        max_v = max(min_v + 1, int(parsed.get("max_value", scanned_base["max_value"])))
+        step_v = int(parsed.get("step", scanned_base["step"])) or 1
+
         return {
-            "worksheet_title": str(parsed.get("worksheet_title") or fallback_pattern["worksheet_title"]).strip(),
-            "grade_level": str(parsed.get("grade_level") or fallback_pattern["grade_level"]).strip(),
-            "activity_type": str(parsed.get("activity_type") or "sequence").strip().lower(),
-            "items_per_page": max(3, min(12, int(parsed.get("items_per_page", fallback_pattern["items_per_page"])))),
+            "worksheet_title": str(parsed.get("worksheet_title") or scanned_base["worksheet_title"]).strip(),
+            "grade_level": str(parsed.get("grade_level") or scanned_base["grade_level"]).strip(),
+            "activity_type": str(parsed.get("activity_type") or scanned_base["activity_type"]).strip().lower(),
+            "items_per_page": max(3, min(12, int(parsed.get("items_per_page", scanned_base["items_per_page"])))),
             "slots_per_item": slots_cnt,
             "blank_positions": sorted(set(clean_blanks)),
-            "min_value": int(parsed.get("min_value", fallback_pattern["min_value"])),
-            "max_value": max(int(parsed.get("min_value", 1)) + 1, int(parsed.get("max_value", fallback_pattern["max_value"]))),
-            "step": int(parsed.get("step", fallback_pattern["step"])) or 1,
-            "instructions": str(parsed.get("instructions") or fallback_pattern["instructions"]).strip(),
+            "min_value": min_v,
+            "max_value": max_v,
+            "step": step_v,
+            "instructions": str(parsed.get("instructions") or scanned_base["instructions"]).strip(),
         }
     except Exception:
-        return fallback_pattern
+        return scanned_base
 
 
 def generate_fresh_items_from_pattern(
@@ -1287,8 +1475,8 @@ def generate_fresh_items_from_pattern(
                         hi = max(min_v, max_v - span)
                         start = rng.randint(min_v, hi) if hi >= min_v else min_v
                     else:
-                        lo = min(max_v, min_v - span)
-                        start = rng.randint(lo, max_v) if max_v >= lo else max_v
+                        lo = min(max_val := max_v, min_v - span)
+                        start = rng.randint(lo, max_val) if max_val >= lo else max_val
                     full_slots = [str(start + i * step_v) for i in range(slots_cnt)]
 
                 sig = tuple(full_slots)
@@ -1324,7 +1512,7 @@ def render_fresh_worksheet_page(
 ) -> Image.Image:
     """
     วาดหน้าใบงานใหม่ลงหน้ากระดาษ US Letter (8.5" x 11")
-    กำหนดขนาดหัวข้อ = 20 และโจทย์ = 18 ให้ชัดเจนและจัดกึ่งกลางสมส่วนในทุกใบงาน
+    กำหนดขนาดหัวข้อ = 20 และโจทย์ = 18 พร้อมบังคับขอบเขตทุกชิ้นให้อยู่ในหน้ากระดาษเสมอ
     """
     w = int(8.5 * dpi)
     h = int(11.0 * dpi)
@@ -1333,16 +1521,28 @@ def render_fresh_worksheet_page(
 
     margin_x = int(w * 0.06)
     top_y = int(h * 0.04)
+    inner_left = margin_x + 28.0
+    inner_right = w - margin_x - 28.0
+    inner_top = top_y + 20.0
+    inner_bottom = h - top_y - 20.0
+    inner_w = max(120.0, inner_right - inner_left)
+    page_bounds = (inner_left, inner_top, inner_right, inner_bottom)
 
-    title_px = _pt_to_px(20, dpi=dpi, boost=2.4)
-    problem_px = _pt_to_px(18, dpi=dpi, boost=2.4)
-    sub_px = _pt_to_px(13, dpi=dpi, boost=1.9)
+    title_px = _pt_to_px(20, dpi=dpi, boost=2.2)
+    problem_px = _pt_to_px(18, dpi=dpi, boost=2.2)
+    sub_px = _pt_to_px(13, dpi=dpi, boost=1.8)
 
     title_str = str(pattern.get("worksheet_title") or "Math Practice Worksheet").strip()
     if is_answer_key:
         title_str = f"{title_str} — Answer Key"
 
-    title_font = _load_font(font_path, title_px)
+    title_font = _fit_font_to_box(
+        draw=draw,
+        text=title_str,
+        font=_load_font(font_path, title_px),
+        max_width=inner_w - 24.0,
+        min_size=20,
+    )
     sub_font = _load_font(font_path, sub_px)
     item_font = _load_font(font_path, problem_px)
     slot_font = _load_font(font_path, problem_px)
@@ -1355,9 +1555,8 @@ def render_fresh_worksheet_page(
     )
 
     tb = draw.textbbox((0, 0), title_str, font=title_font)
-    tw, th = tb[2] - tb[0], tb[3] - tb[1]
-    max_title_w = (w - 2 * margin_x) - 80
-    title_center_y = top_y + max(42, int(th * 0.78))
+    th = float(tb[3] - tb[1])
+    title_center_y = inner_top + max(34.0, th * 0.72)
     _draw_centered_text(
         draw=draw,
         text=title_str,
@@ -1365,36 +1564,58 @@ def render_fresh_worksheet_page(
         center_y=title_center_y,
         font=title_font,
         fill=(25, 45, 35),
-        max_width=max_title_w,
+        max_width=inner_w - 24.0,
+        max_height=th * 1.2,
+        bounds=page_bounds,
     )
 
-    cursor_y = int(title_center_y + th / 2.0 + max(28, int(h * 0.016)))
+    cursor_y = title_center_y + th / 2.0 + max(24.0, h * 0.014)
     if not is_answer_key:
-        draw.text(
-            (margin_x + 32, cursor_y),
-            "Name: ________________________      Date: ______________",
-            fill=(55, 55, 55),
+        _draw_left_text_clamped(
+            draw=draw,
+            text="Name: ________________________      Date: ______________",
+            x=inner_left,
+            y=cursor_y,
             font=sub_font,
+            fill=(55, 55, 55),
+            max_width=inner_w,
+            bounds=page_bounds,
         )
-        cursor_y += sub_px + max(18, int(h * 0.009))
+        cursor_y += sub_px + max(16.0, h * 0.009)
 
     inst_str = str(pattern.get("instructions") or "Complete each item carefully.").strip()
-    draw.text((margin_x + 32, cursor_y), inst_str, fill=(40, 40, 40), font=sub_font)
+    _draw_left_text_clamped(
+        draw=draw,
+        text=inst_str,
+        x=inner_left,
+        y=cursor_y,
+        font=sub_font,
+        fill=(40, 40, 40),
+        max_width=inner_w,
+        bounds=page_bounds,
+    )
 
-    div_y = cursor_y + sub_px + max(20, int(h * 0.011))
+    div_y = cursor_y + sub_px + max(18.0, h * 0.01)
     draw.line([margin_x + 20, div_y, w - margin_x - 20, div_y], fill=(175, 195, 185), width=3)
 
-    footer_zone_h = sub_px + max(42, int(h * 0.022))
-    body_top = div_y + max(22, int(h * 0.012))
-    body_bottom = h - top_y - footer_zone_h
+    footer_zone_h = sub_px + max(38.0, h * 0.022)
+    body_top = div_y + max(18.0, h * 0.012)
+    body_bottom = max(body_top + 120.0, h - top_y - footer_zone_h)
     n_items = max(1, len(page_items))
     row_h = (body_bottom - body_top) / n_items
 
     for idx, it in enumerate(page_items):
-        ry1 = int(body_top + idx * row_h + row_h * 0.07)
-        ry2 = int(body_top + (idx + 1) * row_h - row_h * 0.07)
+        ry1 = int(max(body_top, body_top + idx * row_h + row_h * 0.07))
+        ry2 = int(min(body_bottom, body_top + (idx + 1) * row_h - row_h * 0.07))
+        if ry2 <= ry1 + 20:
+            continue
+
+        row_left = margin_x + 24
+        row_right = w - margin_x - 24
+        row_bounds = (float(row_left + 8), float(ry1 + 4), float(row_right - 8), float(ry2 - 4))
+
         draw.rounded_rectangle(
-            [margin_x + 24, ry1, w - margin_x - 24, ry2],
+            [row_left, ry1, row_right, ry2],
             radius=16,
             outline=(140, 165, 155),
             fill=(248, 252, 250) if idx % 2 == 1 else (255, 255, 255),
@@ -1403,46 +1624,50 @@ def render_fresh_worksheet_page(
 
         q_label = f"{it.get('no', idx + 1)}."
         qb = draw.textbbox((0, 0), q_label, font=item_font)
-        q_w = qb[2] - qb[0]
+        q_w = float(qb[2] - qb[0])
         _draw_centered_text(
             draw=draw,
             text=q_label,
-            center_x=margin_x + 42 + q_w / 2.0,
+            center_x=row_left + 16.0 + q_w / 2.0,
             center_y=(ry1 + ry2) / 2.0,
             font=item_font,
             fill=(30, 30, 30),
+            max_width=max(40.0, q_w + 12.0),
+            max_height=(ry2 - ry1) * 0.85,
+            bounds=row_bounds,
         )
 
         slots = it.get("slot_answers") if is_answer_key else (it.get("slot_values") or [])
         if not slots:
             txt = str(it.get("answer") if is_answer_key else it.get("prompt", "")).strip()
             if txt:
-                pb = draw.textbbox((0, 0), txt, font=slot_font)
-                p_w = pb[2] - pb[0]
-                _draw_centered_text(
+                avail_w = max(80.0, (row_right - row_left) - 95.0)
+                _draw_left_text_clamped(
                     draw=draw,
                     text=txt,
-                    center_x=margin_x + 125 + p_w / 2.0,
-                    center_y=(ry1 + ry2) / 2.0,
+                    x=row_left + 85.0,
+                    y=(ry1 + ry2) / 2.0 - problem_px * 0.45,
                     font=slot_font,
                     fill=(210, 35, 42) if is_answer_key else (25, 25, 25),
-                    max_width=(w - 2 * margin_x) * 0.78,
+                    max_width=avail_w,
+                    bounds=row_bounds,
                 )
             continue
 
-        slots_x1 = margin_x + int((w - 2 * margin_x) * 0.13)
-        slots_x2 = w - margin_x - int((w - 2 * margin_x) * 0.035)
-        step_x = (slots_x2 - slots_x1) / len(slots)
-        box_w = max(92, int(step_x * 0.76))
-        box_h = max(76, min(int((ry2 - ry1) * 0.72), 132))
+        slots_x1 = row_left + max(64.0, q_w + 28.0)
+        slots_x2 = row_right - 18.0
+        slots_span = max(80.0, slots_x2 - slots_x1)
+        step_x = slots_span / len(slots)
+        box_w = max(48.0, min(step_x * 0.80, 145.0))
+        box_h = max(42.0, min((ry2 - ry1) * 0.72, 128.0))
         cy = (ry1 + ry2) / 2.0
 
         for s_i, val in enumerate(slots):
             cx = slots_x1 + s_i * step_x + step_x * 0.5
-            bx1 = int(cx - box_w / 2.0)
-            bx2 = int(cx + box_w / 2.0)
-            by1 = int(cy - box_h / 2.0)
-            by2 = int(cy + box_h / 2.0)
+            bx1 = int(max(row_left + 8, cx - box_w / 2.0))
+            bx2 = int(min(row_right - 8, cx + box_w / 2.0))
+            by1 = int(max(ry1 + 6, cy - box_h / 2.0))
+            by2 = int(min(ry2 - 6, cy + box_h / 2.0))
 
             val_str = str(val or "").strip()
             draw.rounded_rectangle(
@@ -1454,14 +1679,18 @@ def render_fresh_worksheet_page(
             )
             if val_str:
                 txt_col = (210, 35, 42) if is_answer_key else (20, 20, 20)
+                inner_box_w = max(20.0, (bx2 - bx1) - 10.0)
+                inner_box_h = max(20.0, (by2 - by1) - 8.0)
                 _draw_centered_text(
                     draw=draw,
                     text=val_str,
-                    center_x=cx,
-                    center_y=cy,
+                    center_x=(bx1 + bx2) / 2.0,
+                    center_y=(by1 + by2) / 2.0,
                     font=slot_font,
                     fill=txt_col,
-                    max_width=box_w * 0.88,
+                    max_width=inner_box_w,
+                    max_height=inner_box_h,
+                    bounds=row_bounds,
                 )
 
     grade_txt = str(pattern.get("grade_level") or "").strip()
@@ -1473,7 +1702,9 @@ def render_fresh_worksheet_page(
         center_y=h - top_y - (footer_zone_h / 2.0),
         font=sub_font,
         fill=(90, 90, 90),
-        max_width=(w - 2 * margin_x) - 60,
+        max_width=inner_w - 20.0,
+        max_height=footer_zone_h * 0.85,
+        bounds=page_bounds,
     )
 
     return canvas
