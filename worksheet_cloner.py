@@ -15,14 +15,43 @@ from google.genai import types
 DEFAULT_CLONER_MODEL = "gemini-3.5-flash-lite"
 
 
+def _is_valid_path(val: Any) -> bool:
+    return isinstance(val, (str, bytes, os.PathLike))
+
+
 # ---------------------------------------------------------
 # 1. Helper: โหลดฟอนต์และคำนวณขนาดให้พอดีกับกรอบสล็อต
 # ---------------------------------------------------------
-def _load_font(font_path: Optional[str], size: int) -> ImageFont.FreeTypeFont:
+def _load_font(font_path: Any, size: int) -> ImageFont.FreeTypeFont:
     target_size = max(12, int(size))
-    candidates: List[str] = []
-    if font_path and os.path.exists(font_path):
-        candidates.append(font_path)
+
+    # รองรับกรณีส่ง io.BytesIO หรือ bytes เข้ามาเป็น font_path โดยตรง
+    if isinstance(font_path, (bytes, bytearray)):
+        try:
+            f = ImageFont.truetype(io.BytesIO(bytes(font_path)), target_size)
+            test_box = f.getbbox("Ag0")
+            if test_box and (test_box[3] - test_box[1]) >= max(8, int(target_size * 0.45)):
+                return f
+        except Exception:
+            pass
+    elif isinstance(font_path, io.BytesIO):
+        try:
+            font_path.seek(0)
+            f = ImageFont.truetype(font_path, target_size)
+            test_box = f.getbbox("Ag0")
+            if test_box and (test_box[3] - test_box[1]) >= max(8, int(target_size * 0.45)):
+                return f
+        except Exception:
+            pass
+
+    candidates: List[Any] = []
+    if _is_valid_path(font_path):
+        try:
+            if os.path.exists(font_path):
+                candidates.append(font_path)
+        except TypeError:
+            pass
+
     candidates.extend([
         "fonts/Fredoka-SemiBold.ttf",
         "fonts/Fredoka-Bold.ttf",
@@ -34,16 +63,19 @@ def _load_font(font_path: Optional[str], size: int) -> ImageFont.FreeTypeFont:
         "C:/Windows/Fonts/calibrib.ttf",
         "C:/Windows/Fonts/comicbd.ttf",
     ])
+
     for path in candidates:
-        if os.path.exists(path):
-            try:
-                f = ImageFont.truetype(path, target_size)
-                # ยืนยันว่าฟอนต์ขยายขนาดได้จริง (บาง environment โหลด truetype แล้ว size ไม่เปลี่ยน)
-                test_box = f.getbbox("Ag0")
-                if test_box and (test_box[3] - test_box[1]) >= max(8, int(target_size * 0.45)):
-                    return f
-            except Exception:
-                pass
+        if not _is_valid_path(path):
+            continue
+        try:
+            if not os.path.exists(path):
+                continue
+            f = ImageFont.truetype(path, target_size)
+            test_box = f.getbbox("Ag0")
+            if test_box and (test_box[3] - test_box[1]) >= max(8, int(target_size * 0.45)):
+                return f
+        except Exception:
+            pass
 
     default_font = ImageFont.load_default()
     if hasattr(default_font, "font_variant"):
@@ -1302,7 +1334,6 @@ def render_fresh_worksheet_page(
     margin_x = int(w * 0.06)
     top_y = int(h * 0.04)
 
-    # กำหนดขนาดตาม 20 (หัวข้อ) และ 18 (โจทย์) พร้อมสเกลให้เด่นชัดอ่านง่ายบนหน้าใบงานพิมพ์
     title_px = _pt_to_px(20, dpi=dpi, boost=2.4)
     problem_px = _pt_to_px(18, dpi=dpi, boost=2.4)
     sub_px = _pt_to_px(13, dpi=dpi, boost=1.9)
