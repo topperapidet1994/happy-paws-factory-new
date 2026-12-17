@@ -40,12 +40,14 @@ def _fit_text_font(
     box_w: int,
     box_h: int,
     font_path: Optional[str] = None,
-    min_size: int = 10,
-    max_size: int = 64,
+    min_size: int = 18,
+    max_size: int = 96,
 ) -> ImageFont.FreeTypeFont:
-    target_w = max(8, int(box_w * 0.88))
-    target_h = max(8, int(box_h * 0.82))
-    for size in range(min(max_size, target_h), min_size - 1, -2):
+    """คำนวณขนาดฟอนต์ให้ใหญ่และชัดเจนพอดีกับกรอบสล็อต"""
+    target_w = max(14, int(box_w * 1.15))
+    target_h = max(14, int(box_h * 1.15))
+    upper = max(min_size, min(max_size, int(target_h * 1.25)))
+    for size in range(upper, min_size - 1, -2):
         font = _load_font(font_path, size)
         bbox = draw.textbbox((0, 0), text, font=font)
         tw = bbox[2] - bbox[0]
@@ -53,7 +55,6 @@ def _fit_text_font(
         if tw <= target_w and th <= target_h:
             return font
     return _load_font(font_path, min_size)
-
 
 def _norm_to_px(box_2d: Any, img_w: int, img_h: int) -> Optional[Tuple[int, int, int, int]]:
     if not isinstance(box_2d, (list, tuple)) or len(box_2d) != 4:
@@ -373,21 +374,22 @@ Rules:
 # ---------------------------------------------------------
 # 5. วาดตัวเลขใหม่และรูปภาพใหม่ลงตามกรอบสล็อตเดิมเป๊ะๆ
 # ---------------------------------------------------------
+
 def render_cloned_page(
     clean_template: Image.Image,
     layout_data: Dict[str, Any],
     page_problems: List[Dict[str, Any]],
     is_answer_key: bool = False,
     font_path: Optional[str] = None,
-    text_color: Tuple[int, int, int] = (30, 30, 30),
+    text_color: Tuple[int, int, int] = (25, 25, 25),
     answer_color: Tuple[int, int, int] = (210, 35, 42),
     page_label: Optional[str] = None,
     slot_images: Optional[List[Image.Image]] = None,
     slot_offsets: Optional[Dict[str, Tuple[int, int]]] = None,
 ) -> Image.Image:
     """
-    วาดตัวเลขใหม่ลงกึ่งกลางแต่ละ slot และแปะรูปภาพใหม่ลงใน `image_box` (ถ้ามี)
-    สามารถปรับขยับตำแหน่งรายจุดเพิ่มได้ผ่าน `slot_offsets` เช่น {"1:2": (0, -2)}
+    วาดตัวเลขใหม่ลงกึ่งกลางแต่ละ slot ด้วยขนาดที่สมสัดส่วนกับหน้ากระดาษ
+    และเรียงสล็อตตามแนวนอนเพื่อให้ตำแหน่งตรงกับแถวเดิม
     """
     img = clean_template.copy().convert("RGB")
     draw = ImageDraw.Draw(img)
@@ -395,33 +397,45 @@ def render_cloned_page(
     items = layout_data.get("items", [])
     offsets = slot_offsets or {}
 
+    slot_max_font = max(36, int(img_h * 0.028))
+    slot_min_font = max(18, int(img_h * 0.014))
+    box_max_font = max(44, int(img_h * 0.034))
+
     for idx, item in enumerate(items):
         if idx >= len(page_problems):
             break
         item_id = item.get("id", idx + 1)
         prob = page_problems[idx]
 
-        # วางรูปภาพใหม่ในกรอบ image_box ของข้อนั้น (หากมีส่งรูปเข้ามา)
         if slot_images:
             img_px = _norm_to_px(item.get("image_box"), img_w, img_h)
             if img_px:
                 ix1, iy1, ix2, iy2 = img_px
-                ibw, ibh = max(8, ix2 - ix1), max(8, iy2 - iy1)
+                ibw, ibh = max(12, ix2 - ix1), max(12, iy2 - iy1)
                 raw_clip = slot_images[idx % len(slot_images)].convert("RGBA")
-                raw_clip.thumbnail((int(ibw * 0.9), int(ibh * 0.9)), Image.Resampling.LANCZOS)
+                raw_clip.thumbnail((int(ibw * 0.95), int(ibh * 0.95)), Image.Resampling.LANCZOS)
                 paste_x = ix1 + (ibw - raw_clip.width) // 2
                 paste_y = iy1 + (ibh - raw_clip.height) // 2
                 img.paste(raw_clip, (paste_x, paste_y), mask=raw_clip)
 
-        slots = item.get("slots") or []
+        raw_slots = item.get("slots") or []
         slot_vals = prob.get("slot_values") or []
         slot_ans = prob.get("slot_answers") or []
 
-        if slots:
-            for s_i, sl in enumerate(slots):
+        if raw_slots:
+            # จับคู่สล็อตเดิมกับค่าตามลำดับ slot_index หรือ index เดิม แล้วเรียงตามพิกัดซ้ายไปขวา
+            paired = []
+            for s_i, sl in enumerate(raw_slots):
                 s_px = _norm_to_px(sl.get("box"), img_w, img_h)
                 if not s_px:
                     continue
+                val_str = slot_vals[s_i].strip() if s_i < len(slot_vals) else ""
+                ans_str = slot_ans[s_i].strip() if s_i < len(slot_ans) else ""
+                paired.append((s_px[0], s_i, sl, s_px, val_str, ans_str))
+
+            paired.sort(key=lambda t: t[0])
+
+            for _, s_i, sl, s_px, val_str, ans_str in paired:
                 x1, y1, x2, y2 = s_px
                 slot_no = sl.get("slot_index", s_i + 1)
                 dx, dy = offsets.get(f"{item_id}:{slot_no}", (0, 0))
@@ -430,33 +444,49 @@ def render_cloned_page(
                 y1 += dy
                 y2 += dy
 
-                bw, bh = max(8, x2 - x1), max(8, y2 - y1)
+                bw, bh = max(16, x2 - x1), max(16, y2 - y1)
                 is_blank = bool(sl.get("is_blank", False))
-                val_str = slot_vals[s_i].strip() if s_i < len(slot_vals) else ""
-                ans_str = slot_ans[s_i].strip() if s_i < len(slot_ans) else ""
 
+                draw_str = ""
+                fill_rgb = text_color
                 if not is_blank and val_str:
-                    font = _fit_text_font(draw, val_str, bw, bh, font_path=font_path, max_size=36)
-                    bbox = draw.textbbox((0, 0), val_str, font=font)
-                    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-                    tx = x1 + (bw - tw) // 2 - bbox[0]
-                    ty = y1 + (bh - th) // 2 - bbox[1]
-                    draw.text((tx, ty), val_str, fill=text_color, font=font)
+                    draw_str = val_str
+                    fill_rgb = text_color
                 elif is_answer_key and ans_str:
-                    font = _fit_text_font(draw, ans_str, bw, bh, font_path=font_path, max_size=36)
-                    bbox = draw.textbbox((0, 0), ans_str, font=font)
+                    draw_str = ans_str
+                    fill_rgb = answer_color
+
+                if draw_str:
+                    font = _fit_text_font(
+                        draw,
+                        draw_str,
+                        bw,
+                        bh,
+                        font_path=font_path,
+                        min_size=slot_min_font,
+                        max_size=slot_max_font,
+                    )
+                    bbox = draw.textbbox((0, 0), draw_str, font=font)
                     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
                     tx = x1 + (bw - tw) // 2 - bbox[0]
                     ty = y1 + (bh - th) // 2 - bbox[1]
-                    draw.text((tx, ty), ans_str, fill=answer_color, font=font)
+                    draw.text((tx, ty), draw_str, fill=fill_rgb, font=font)
         else:
             p_text = str(prob.get("prompt", "")).strip()
             a_text = str(prob.get("answer", "")).strip()
             p_px = _norm_to_px(item.get("problem_box"), img_w, img_h)
             if p_px and p_text:
                 x1, y1, x2, y2 = p_px
-                bw, bh = max(8, x2 - x1), max(8, y2 - y1)
-                font = _fit_text_font(draw, p_text, bw, bh, font_path=font_path, max_size=48)
+                bw, bh = max(16, x2 - x1), max(16, y2 - y1)
+                font = _fit_text_font(
+                    draw,
+                    p_text,
+                    bw,
+                    bh,
+                    font_path=font_path,
+                    min_size=slot_min_font,
+                    max_size=box_max_font,
+                )
                 bbox = draw.textbbox((0, 0), p_text, font=font)
                 tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
                 tx = x1 + (bw - tw) // 2 - bbox[0]
@@ -467,8 +497,16 @@ def render_cloned_page(
                 a_px = _norm_to_px(item.get("answer_box"), img_w, img_h)
                 if a_px:
                     ax1, ay1, ax2, ay2 = a_px
-                    abw, abh = max(8, ax2 - ax1), max(8, ay2 - ay1)
-                    afont = _fit_text_font(draw, a_text, abw, abh, font_path=font_path, max_size=48)
+                    abw, abh = max(16, ax2 - ax1), max(16, ay2 - ay1)
+                    afont = _fit_text_font(
+                        draw,
+                        a_text,
+                        abw,
+                        abh,
+                        font_path=font_path,
+                        min_size=slot_min_font,
+                        max_size=box_max_font,
+                    )
                     abbox = draw.textbbox((0, 0), a_text, font=afont)
                     atw, ath = abbox[2] - abbox[0], abbox[3] - abbox[1]
                     atx = ax1 + (abw - atw) // 2 - abbox[0]
@@ -476,7 +514,7 @@ def render_cloned_page(
                     draw.text((atx, aty), a_text, fill=answer_color, font=afont)
 
     if page_label:
-        badge_font = _load_font(font_path, max(16, int(img_h * 0.018)))
+        badge_font = _load_font(font_path, max(18, int(img_h * 0.018)))
         draw.text(
             (int(img_w * 0.03), int(img_h * 0.015)),
             page_label,
@@ -485,7 +523,6 @@ def render_cloned_page(
         )
 
     return img
-
 
 # ---------------------------------------------------------
 # 6. Export เป็น PDF ขนาด US Letter (8.5" x 11")
